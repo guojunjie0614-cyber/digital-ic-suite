@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import math
 from pathlib import Path
 
 BUDGET_METRICS = {
@@ -12,6 +13,7 @@ BUDGET_METRICS = {
     "undriven_output_bits_max": ("undriven_output_bits", "max"),
     "max_fanout_max": ("max_fanout", "max"),
     "ff_bits_max": ("ff_bits", "max"),
+    "reset_ff_bits_max": ("reset_ff_bits", "max"),
     "memory_bits_min": ("memory_bits", "min"),
     "memory_bits_max": ("memory_bits", "max"),
     "memory_objects_min": ("memory_objects", "min"),
@@ -26,6 +28,14 @@ METRIC_ALIASES = {
     "ff_bits_estimate": "ff_bits",
     "mux_data_bits_estimate": "mux_data_bits",
     "logic_depth": "word_depth",
+}
+
+REGRESSION_METRICS = {
+    "ff_bits", "reset_ff_bits", "latch_bits", "comb_loops",
+    "stuck_output_bits", "undriven_output_bits", "max_fanout",
+    "memory_bits", "memory_objects", "mux_data_bits",
+    "gate_depth", "word_depth",
+    "multiply", "add_sub", "compare", "shift", "divide_mod", "mux",
 }
 
 RESOURCE_OPERATIONS = {"multiply", "add_sub", "compare", "shift", "divide_mod", "mux"}
@@ -68,6 +78,30 @@ def _selector_error(selector, fields: set[str]) -> str | None:
     if unknown:
         return f"unknown match fields: {sorted(unknown, key=str)}"
     return None
+
+
+def _validate_regression_limits(raw_limits) -> tuple[dict[str, float], list[dict]]:
+    if raw_limits is None:
+        return {}, []
+    if not isinstance(raw_limits, dict):
+        return {}, [{
+            "name": "budget:limits.regression_pct_max",
+            "status": "fail",
+            "reason": "regression_pct_max must be a mapping",
+        }]
+    parsed: dict[str, float] = {}
+    errors: list[dict] = []
+    for k, v in raw_limits.items():
+        canon = METRIC_ALIASES.get(str(k), str(k))
+        tag = f"budget:limits.regression_pct_max.{k}"
+        if canon not in REGRESSION_METRICS:
+            errors.append({"name": tag, "status": "fail", "reason": f"unknown regression metric: {k!r}"})
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or float(v) < 0:
+            errors.append({"name": tag, "status": "fail", "reason": "regression limit must be a finite non-negative number"})
+            continue
+        parsed[canon] = float(v)
+    return parsed, errors
 
 
 def _shape_errors(budget: dict) -> list[dict]:
@@ -124,9 +158,16 @@ def _shape_errors(budget: dict) -> list[dict]:
     if unknown_limits:
         errors.append({"name": "budget:limits", "status": "fail", "reason": f"unknown limit fields: {sorted(unknown_limits)}"})
     for f in BUDGET_METRICS:
-        v = limits.get(f)
-        if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 0):
-            errors.append({"name": f"budget:limits.{f}", "status": "fail", "reason": "limit must be a non-negative integer"})
+        if f in limits:
+            v = limits[f]
+            if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                errors.append({"name": f"budget:limits.{f}", "status": "fail", "reason": "limit must be a non-negative integer"})
+    if "regression_pct_max" in limits:
+        if limits["regression_pct_max"] is None:
+            errors.append({"name": "budget:limits.regression_pct_max", "status": "fail", "reason": "regression_pct_max must be a mapping"})
+        else:
+            _, reg_errors = _validate_regression_limits(limits["regression_pct_max"])
+            errors.extend(reg_errors)
     return errors
 
 
@@ -230,10 +271,14 @@ def check_budget(budget: dict, qor: dict) -> dict:
     limits.setdefault("latch_bits_max", 0)
     if "comb_loops" in qor:
         limits.setdefault("comb_loops_max", 0)
+    if "undriven_output_bits" in qor:
+        limits.setdefault("undriven_output_bits_max", 0)
     for field, (metric, rule) in BUDGET_METRICS.items():
         val = limits.get(field)
         if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
             actual = qor.get(metric)
+            if metric == "latch_bits" and "unwaived_latch_bits" in qor:
+                actual = qor["unwaived_latch_bits"]
             if actual is None and metric == "ff_bits":
                 actual = qor.get("ff_bits_estimate")
             if actual is None and metric == "mux_data_bits":
@@ -256,11 +301,12 @@ def metric_map(qor: dict) -> dict[str, int | None]:
     word_depth = qor.get("word_depth", qor.get("logic_depth"))
     result: dict[str, int | None] = {
         "ff_bits": ff,
-        "latch_bits": qor.get("latch_bits", 0),
-        "comb_loops": qor.get("comb_loops", 0),
-        "stuck_output_bits": qor.get("stuck_output_bits", 0),
-        "undriven_output_bits": qor.get("undriven_output_bits", 0),
-        "max_fanout": qor.get("max_fanout", 0),
+        "reset_ff_bits": qor.get("reset_ff_bits"),
+        "latch_bits": qor.get("latch_bits"),
+        "comb_loops": qor.get("comb_loops"),
+        "stuck_output_bits": qor.get("stuck_output_bits"),
+        "undriven_output_bits": qor.get("undriven_output_bits"),
+        "max_fanout": qor.get("max_fanout"),
         "memory_objects": qor.get("memory_objects"),
         "memory_bits": qor.get("memory_bits"),
         "mux_data_bits": mux,
@@ -278,16 +324,21 @@ def compare_baseline(baseline: dict, current_qor: dict, budget: dict | None = No
     after = metric_map(current_qor)
 
     b_section = (budget or {}).get("limits") or (budget or {}).get("audit") or {}
-    raw_limits = b_section.get("regression_pct_max") or {}
-    limits: dict[str, float] = {}
-    if isinstance(raw_limits, dict):
-        for k, v in raw_limits.items():
-            canon = METRIC_ALIASES.get(str(k), str(k))
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
-                limits[canon] = float(v)
+    if not isinstance(b_section, dict):
+        b_section = {}
+    has_reg = "regression_pct_max" in b_section
+    raw_limits = b_section.get("regression_pct_max") if has_reg else None
+    limits, reg_errors = _validate_regression_limits(raw_limits) if has_reg else ({}, [])
+    if has_reg and raw_limits is None:
+        reg_errors.append({
+            "name": "budget:limits.regression_pct_max",
+            "status": "fail",
+            "reason": "regression_pct_max must be a mapping",
+        })
 
     ordered_keys = [
-        "ff_bits", "latch_bits", "comb_loops", "stuck_output_bits", "max_fanout",
+        "ff_bits", "reset_ff_bits", "latch_bits", "comb_loops",
+        "stuck_output_bits", "undriven_output_bits", "max_fanout",
         "memory_bits", "memory_objects",
         "gate_depth", "word_depth", "mux_data_bits",
         "multiply", "add_sub", "compare", "shift", "divide_mod", "mux",
@@ -295,13 +346,19 @@ def compare_baseline(baseline: dict, current_qor: dict, budget: dict | None = No
     for extra_k in sorted((set(before) | set(after) | set(limits)) - set(ordered_keys)):
         ordered_keys.append(extra_k)
 
-    rows, failures = [], []
+    rows, failures = [], list(reg_errors)
     for metric in ordered_keys:
         old, new = before.get(metric), after.get(metric)
         limit = limits.get(metric)
         row: dict = {"metric": metric, "baseline": old, "current": new}
         if old is None or new is None:
-            row["status"] = "unavailable"
+            if limit is not None:
+                row["limit_pct"] = limit
+                row["status"] = "fail"
+                row["reason"] = "metric unavailable (NOT_RUN)"
+                failures.append(row)
+            else:
+                row["status"] = "unavailable"
         else:
             row["delta"] = new - old
             row["delta_pct"] = (0.0 if new == 0 else None) if old == 0 else (new - old) / abs(old) * 100.0

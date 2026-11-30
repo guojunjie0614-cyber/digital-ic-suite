@@ -27,6 +27,7 @@ class Filelist:
     library_dirs: list[Path]
     libexts: list[str]
     filelists: list[Path]
+    base_dir: Path | None = None
 
 
 def _unique(items: list) -> list:
@@ -96,8 +97,8 @@ class Parser:
     visited: set[tuple[Path, Path]] = field(default_factory=set)
     cwd: Path | None = None
 
-    def parse(self, root: Path) -> Filelist:
-        self.cwd = root.resolve().parent
+    def parse(self, root: Path, base_dir: Path | None = None) -> Filelist:
+        self.cwd = base_dir.resolve() if base_dir is not None else root.resolve().parent
         self._read(root.resolve(), self.cwd)
         for directory in _unique(self.library_dirs):
             if not directory.is_dir():
@@ -116,6 +117,7 @@ class Parser:
             library_dirs=_unique(self.library_dirs),
             libexts=libexts,
             filelists=_unique(self.filelists),
+            base_dir=self.cwd,
         )
 
     def _read(self, path: Path, content_base: Path) -> None:
@@ -186,5 +188,16 @@ class Parser:
         self.defines.extend(item for item in raw.split("+") if item)
 
 
-def parse_filelist(path: Path) -> Filelist:
-    return Parser().parse(path)
+def parse_filelist(path: Path, base_dir: Path | None = None) -> Filelist:
+    if base_dir is not None:
+        return Parser().parse(path, base_dir=base_dir)
+    try:
+        return Parser().parse(path, base_dir=path.resolve().parent)
+    except SystemExit as first_err:
+        cwd = Path.cwd().resolve()
+        if cwd != path.resolve().parent:
+            try:
+                return Parser().parse(path, base_dir=cwd)
+            except SystemExit:
+                pass
+        raise first_err

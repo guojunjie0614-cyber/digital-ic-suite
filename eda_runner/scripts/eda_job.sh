@@ -8,7 +8,7 @@ EXEC_SH="$DIR/eda_exec.sh"
 usage() {
   cat <<'EOF'
 Usage: eda_job.sh [--config <tools.yaml>] [--target <name>] init <job> [--reuse]
-       eda_job.sh [--config <tools.yaml>] [--target <name>] sync <job> <local-path> [remote-subdir]
+       eda_job.sh [--config <tools.yaml>] [--target <name>] sync <job> <local-path> [remote-subdir] [--exclude <pat>]...
        eda_job.sh [--config <tools.yaml>] [--target <name>] run <job> <tool> --probe|--exec ...|--cmd '...'|--cmd-file <file>
        eda_job.sh [--config <tools.yaml>] [--target <name>] fetch <job> <local-dir> [remote-subdir]
 EOF
@@ -78,14 +78,25 @@ case "$action" in
     ;;
 
   sync)
-    [[ $# -ge 2 && $# -le 3 ]] || { usage >&2; exit 1; }
-    dir="$(job_path "$1")"; local_path="$2"; remote_sub="${3:-src}"
+    [[ $# -ge 2 ]] || { usage >&2; exit 1; }
+    dir="$(job_path "$1")"; local_path="$2"; shift 2
+    remote_sub="src"
+    if [[ $# -ge 1 && "$1" != --* ]]; then
+      remote_sub="$1"; shift
+    fi
+    tar_excludes=(--exclude=.git --exclude=.DS_Store --exclude=__pycache__ --exclude='*.pyc')
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --exclude) [[ $# -ge 2 ]] || { usage >&2; exit 1; }; tar_excludes+=(--exclude="$2"); shift 2 ;;
+        *) usage >&2; exit 1 ;;
+      esac
+    done
     valid_subdir "$remote_sub" || { echo "Invalid remote subdirectory: $remote_sub" >&2; exit 1; }
     [[ -e "$local_path" ]] || { echo "Missing local path: $local_path" >&2; exit 1; }
     parent="$(cd "$(dirname "$local_path")" && pwd)"; name="$(basename "$local_path")"
     target_dir="$dir/$remote_sub/$name"
     sync_script="set -e; d=$(q "$dir"); target=$(q "$target_dir"); test -d \"\$d\"; tmp=\$(mktemp -d \"\$d/.sync.XXXXXX\"); backup=\"\${target}.old.\$\$\"; trap 'test ! -e \"\$target\" && test -e \"\$backup\" && mv \"\$backup\" \"\$target\" || true; rm -rf \"\$tmp\"' EXIT; tar -xzf - -C \"\$tmp\"; test -e \"\$tmp/$(q "$name")\"; mkdir -p $(q "$dir/$remote_sub"); test ! -e \"\$target\" || mv \"\$target\" \"\$backup\"; mv \"\$tmp/$(q "$name")\" \"\$target\"; rm -rf \"\$backup\" \"\$tmp\"; trap - EXIT"
-    COPYFILE_DISABLE=1 tar -czf - -C "$parent" "$name" | "${transport[@]}" "$(wrap_bash "$sync_script")"
+    COPYFILE_DISABLE=1 tar "${tar_excludes[@]}" -czf - -C "$parent" "$name" | "${transport[@]}" "$(wrap_bash "$sync_script")"
     ;;
 
   run)
@@ -119,7 +130,7 @@ mkdir -p "\$run_dir" || exit 18
 printf '%s' $(q "$encoded") | base64 -d >"\$run_dir/command.sh"
 chmod 700 "\$run_dir/command.sh"
 set +e
-( export EDA_JOB_DIR="\$job_dir"; cd "\$job_dir"; bash "\$run_dir/command.sh" ) 2>&1 | tee "\$run_dir/run.log"
+( export EDA_JOB_DIR="\$job_dir"; cd "\$job_dir"; bash "\$run_dir/command.sh" </dev/null ) 2>&1 | tee "\$run_dir/run.log"
 pipe_rc=("\${PIPESTATUS[@]}")
 rc=\${pipe_rc[0]}
 [[ \${pipe_rc[1]} -eq 0 || \$rc -ne 0 ]] || rc=74

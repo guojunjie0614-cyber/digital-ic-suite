@@ -1,4 +1,4 @@
 interface:
   display_name: "Digital IC Suite"
-  short_description: "RTL-to-GDS digital IC front-end design, adaptive local lint/QoR/formal checks, and commercial EDA signoff."
-  default_prompt: "Use $digital-ic-suite to design, verify, or optimize synthesizable Verilog/SystemVerilog RTL through its adaptive local lint/QoR/formal inner loop and commercial EDA signoff outer loop."
+  short_description: "Pure digital IC front-end: macro-architecture DSE, microarchitecture, SV RTL, static/elaboration hardware ledgers, verification/formal, and DC/VCS-SAIF/LEC auditing."
+  default_prompt: "Use $digital-ic-suite for digital IC front-end macro-architecture DSE, RTL design/refactor, verification/formal, local hardware-ledger checks, and commercial DC/VCS-SAIF/LEC audits."

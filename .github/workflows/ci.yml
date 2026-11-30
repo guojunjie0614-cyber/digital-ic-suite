@@ -26,8 +26,13 @@ jobs:
       - name: Run unit and integration test suite
         run: python -B -m unittest discover -s tests -v
 
-      - name: Run tiny_alu_pipe example pre-synthesis QoR check
+      - name: Run tiny_alu_pipe fast static-only and full QoR budget checks
         run: |
+          python rtl_check/scripts/pre_synth_check.py \
+            --static-only \
+            --top tiny_alu_pipe \
+            -f examples/tiny_alu_pipe/rtl.f \
+            --out-dir /tmp/tiny_alu_static
           python rtl_check/scripts/pre_synth_check.py \
             --top tiny_alu_pipe \
             -f examples/tiny_alu_pipe/rtl.f \

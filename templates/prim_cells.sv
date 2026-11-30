@@ -1,4 +1,4 @@
-// Silicon-grade reusable RTL primitive building blocks & inline SVA macros.
+// Reusable front-end RTL primitive building blocks & inline SVA macros.
 // Copy needed primitives or split into one-module-per-file in production projects.
 /* verilator lint_off DECLFILENAME */
 
@@ -30,19 +30,18 @@
 
 `endif
 
-// 1. Two-stage CDC synchronizer for a single-bit FF-driven level signal.
-//    NEVER feed combinational logic directly into d_i.
+// 1. Single-bit 2-stage CDC synchronizer (strictly 1-bit; drive d_i from a flop).
+//    For multi-bit data, use an async Gray-code FIFO or req/ack handshake instead.
 module prim_flop_2sync #(
-  parameter int unsigned WIDTH = 1,
-  parameter logic [WIDTH-1:0] RESET_VAL = '0
+  parameter logic RESET_VAL = 1'b0
 ) (
-  input  logic             clk_i,
-  input  logic             rst_ni,
-  input  logic [WIDTH-1:0] d_i,
-  output logic [WIDTH-1:0] q_o
+  input  logic clk_i,
+  input  logic rst_ni,
+  input  logic d_i,
+  output logic q_o
 );
-  (* ASYNC_REG = "TRUE", dont_touch = "true" *) logic [WIDTH-1:0] sync_q0;
-  (* ASYNC_REG = "TRUE", dont_touch = "true" *) logic [WIDTH-1:0] sync_q1;
+  (* ASYNC_REG = "TRUE", dont_touch = "true" *) logic sync_q0;
+  (* ASYNC_REG = "TRUE", dont_touch = "true" *) logic sync_q1;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -57,44 +56,44 @@ module prim_flop_2sync #(
   assign q_o = sync_q1;
 endmodule
 
-// 2. Async-assert, sync-deassert reset synchronizer with DFT scan bypass.
+// 2. Async-assert, sync-deassert reset synchronizer (STAGES >= 2).
 module prim_rst_sync #(
   parameter int unsigned STAGES = 2
 ) (
   input  logic clk_i,
   input  logic rst_ni,
-  input  logic test_mode_i,
-  input  logic test_rst_ni,
   output logic rst_no
 );
-  (* ASYNC_REG = "TRUE", dont_touch = "true" *) logic [STAGES-1:0] rst_sync_q;
+  localparam int unsigned EFF_STAGES = (STAGES < 2) ? 2 : STAGES;
+  (* ASYNC_REG = "TRUE", dont_touch = "true" *) logic [EFF_STAGES-1:0] rst_sync_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) rst_sync_q <= '0;
-    else         rst_sync_q <= {rst_sync_q[STAGES-2:0], 1'b1};
+    else         rst_sync_q <= {rst_sync_q[EFF_STAGES-2:0], 1'b1};
   end
 
-  assign rst_no = test_mode_i ? test_rst_ni : rst_sync_q[STAGES-1];
+  assign rst_no = rst_sync_q[EFF_STAGES-1];
 endmodule
 
-// 3. Glitch-free Integrated Clock Gating (ICG) wrapper with DFT test_en hook.
-//    Replace synthesis branch with foundry CKLNQD/ICG cell in technology mapping.
+// 3. Behavioral glitch-free Integrated Clock Gating (ICG) wrapper.
+//    Prefer DC automatic -gate_clock inference; swap body with foundry ICG cell if instantiated explicitly.
 module prim_icg (
   input  logic clk_i,
   input  logic en_i,
-  input  logic test_en_i,
   output logic gclk_o
 );
   logic en_lat_q;
 
   always_latch begin
-    if (!clk_i) en_lat_q = en_i | test_en_i;
+    if (!clk_i) en_lat_q = en_i;
   end
 
   assign gclk_o = clk_i & en_lat_q;
 endmodule
 
-// 4. Zero-bubble 2-slot Skid Buffer (cuts combinational ready backpressure paths).
+// 4. Zero-bubble 2-slot Skid Buffer (cuts BOTH forward valid/data and backward ready comb paths).
+//    Holds up to 2 beats: sustains II=1 continuous flow, absorbs sudden 1-cycle stall without loss,
+//    and drains continuously without bubbles while in_ready_o stays registered.
 module prim_skid_buf #(
   parameter int unsigned DATA_W = 32
 ) (
@@ -107,36 +106,62 @@ module prim_skid_buf #(
   input  logic              out_ready_i,
   output logic [DATA_W-1:0] out_data_o
 );
-  logic              buf_valid_q;
-  logic [DATA_W-1:0] buf_data_q;
+  logic              out_valid_q;
+  logic              skid_valid_q;
+  logic [DATA_W-1:0] out_data_q;
+  logic [DATA_W-1:0] skid_data_q;
+  logic              in_fire;
+  logic              out_fire;
 
-  assign in_ready_o  = ~buf_valid_q;
-  assign out_valid_o = in_valid_i | buf_valid_q;
-  assign out_data_o  = buf_valid_q ? buf_data_q : in_data_i;
+  assign in_ready_o  = ~skid_valid_q;
+  assign out_valid_o = out_valid_q;
+  assign out_data_o  = out_data_q;
+
+  assign in_fire  = in_valid_i  && in_ready_o;
+  assign out_fire = out_valid_q && out_ready_i;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      buf_valid_q <= 1'b0;
-    end else if (buf_valid_q) begin
-      if (out_ready_i) buf_valid_q <= 1'b0;
-    end else if (in_valid_i && !out_ready_i) begin
-      buf_valid_q <= 1'b1;
+      out_valid_q  <= 1'b0;
+      skid_valid_q <= 1'b0;
+    end else if (skid_valid_q) begin
+      if (out_fire) begin
+        skid_valid_q <= 1'b0;
+      end
+    end else if (out_valid_q) begin
+      if (out_fire) begin
+        out_valid_q <= in_fire;
+      end else if (in_fire) begin
+        skid_valid_q <= 1'b1;
+      end
+    end else if (in_fire) begin
+      out_valid_q <= 1'b1;
     end
   end
 
-  // Reset-free datapath flop for area/ICG friendliness
+  // Reset-free datapath storage flops: valid-qualified downstream and ICG-friendly.
   always_ff @(posedge clk_i) begin
-    if (!buf_valid_q && in_valid_i && !out_ready_i) begin
-      buf_data_q <= in_data_i;
+    if (skid_valid_q) begin
+      if (out_fire) begin
+        out_data_q <= skid_data_q;
+      end
+    end else if (out_valid_q) begin
+      if (out_fire && in_fire) begin
+        out_data_q <= in_data_i;
+      end else if (!out_fire && in_fire) begin
+        skid_data_q <= in_data_i;
+      end
+    end else if (in_fire) begin
+      out_data_q <= in_data_i;
     end
   end
 endmodule
 
-// 5. Synchronous 1RW SRAM wrapper (1-cycle read latency; swap body for foundry macro).
+// 5. Synchronous 1RW SRAM wrapper (DEPTH >= 2, 1-cycle read latency; swap body for foundry macro).
 module prim_sram_1rw_wrap #(
   parameter int unsigned DEPTH  = 256,
   parameter int unsigned DATA_W = 32,
-  localparam int unsigned ADDR_W = $clog2(DEPTH)
+  localparam int unsigned ADDR_W = (DEPTH > 1) ? $clog2(DEPTH) : 1
 ) (
   input  logic              clk_i,
   input  logic              req_i,
@@ -156,5 +181,14 @@ module prim_sram_1rw_wrap #(
       end
     end
   end
+
+`ifndef SYNTHESIS
+  always @(posedge clk_i) begin
+    if (req_i) begin
+      assert (int'(addr_i) < DEPTH)
+        else $fatal(1, "prim_sram_1rw_wrap addr_i=%0d out of range DEPTH=%0d", addr_i, DEPTH);
+    end
+  end
+`endif
 endmodule
 /* verilator lint_on DECLFILENAME */

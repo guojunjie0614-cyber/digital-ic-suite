@@ -60,6 +60,17 @@ def _operation(cell_type: str) -> str | None:
     return None
 
 
+def _is_reset_ff(cell_type: str) -> bool:
+    low = cell_type.lower()
+    if low in {"$dff", "$dffe"}:
+        return False
+    if low.startswith(("$adff", "$sdff", "$dffsr", "$aldff", "$_sdff", "$_adff", "$_dffsr")):
+        return True
+    if low.startswith("$_dff_") and len(low) > len("$_dff_p_"):
+        return True
+    return False
+
+
 def _memory_cell(cell_name: str, cell: dict) -> dict:
     params = cell.get("parameters", {})
     width = _integer(params, "WIDTH")
@@ -115,6 +126,7 @@ def summarize_netlist(path: Path, top: str) -> dict:
         "top": top_clean,
         "cell_count": 0,
         "ff_bits": 0,
+        "reset_ff_bits": 0,
         "latch_bits": 0,
         "memory_objects": 0,
         "memory_bits": 0,
@@ -124,6 +136,7 @@ def summarize_netlist(path: Path, top: str) -> dict:
         "operator_inventory": [],
         "memory_inventory": [],
         "latch_inventory": [],
+        "instance_ledger": [],
     }
 
     def entry(detail: dict, module_name: str, instance: str) -> dict:
@@ -142,6 +155,17 @@ def summarize_netlist(path: Path, top: str) -> dict:
         module = modules[module_key]
         module_name = _demangle_module_name(module_key, module)
         seen_mem_names: set[str] = set()
+        inst_row = {
+            "instance": instance,
+            "module": module_name,
+            "ff_bits": 0,
+            "reset_ff_bits": 0,
+            "latch_bits": 0,
+            "memory_objects": 0,
+            "memory_bits": 0,
+            "mux_data_bits": 0,
+            "operators": {name: 0 for name in OPERATORS},
+        }
 
         for cell_name, cell in module.get("cells", {}).items():
             cell_type = str(cell.get("type", "unknown"))
@@ -158,19 +182,27 @@ def summarize_netlist(path: Path, top: str) -> dict:
 
             if "latch" in lowered or cell_type == "$sr":
                 totals["latch_bits"] += width
+                inst_row["latch_bits"] += width
                 totals["latch_inventory"].append(
                     entry({"name": _strip_slash(cell_name), "cell_type": cell_type, "width": width},
                           module_name, instance)
                 )
             elif "dff" in lowered or cell_type.startswith("$_DFF"):
                 totals["ff_bits"] += width
+                inst_row["ff_bits"] += width
+                if _is_reset_ff(cell_type):
+                    totals["reset_ff_bits"] += width
+                    inst_row["reset_ff_bits"] += width
 
             if cell_type in {"$mux", "$pmux"}:
-                totals["mux_data_bits"] += width * max(1, _integer(params, "S_WIDTH", 1))
+                mux_bits = width * max(1, _integer(params, "S_WIDTH", 1))
+                totals["mux_data_bits"] += mux_bits
+                inst_row["mux_data_bits"] += mux_bits
 
             op = _operation(cell_type)
             if op is not None:
                 totals["operator_groups"][op] += 1
+                inst_row["operators"][op] += 1
                 detail = {
                     "name": _strip_slash(cell_name),
                     "cell_type": cell_type,
@@ -186,6 +218,8 @@ def summarize_netlist(path: Path, top: str) -> dict:
                 seen_mem_names.add(detail["name"])
                 totals["memory_objects"] += 1
                 totals["memory_bits"] += detail["bits"]
+                inst_row["memory_objects"] += 1
+                inst_row["memory_bits"] += detail["bits"]
                 totals["memory_inventory"].append(entry(detail, module_name, instance))
 
         for memory_name, memory in module.get("memories", {}).items():
@@ -206,7 +240,18 @@ def summarize_netlist(path: Path, top: str) -> dict:
             }
             totals["memory_objects"] += 1
             totals["memory_bits"] += detail["bits"]
+            inst_row["memory_objects"] += 1
+            inst_row["memory_bits"] += detail["bits"]
             totals["memory_inventory"].append(entry(detail, module_name, instance))
+
+        if (
+            inst_row["ff_bits"]
+            or inst_row["latch_bits"]
+            or inst_row["memory_objects"]
+            or inst_row["mux_data_bits"]
+            or any(inst_row["operators"].values())
+        ):
+            totals["instance_ledger"].append(inst_row)
 
     visit(top_key, top_clean, ())
     totals["ff_bits_estimate"] = totals["ff_bits"]
@@ -215,6 +260,9 @@ def summarize_netlist(path: Path, top: str) -> dict:
     totals["operator_inventory"].sort(key=lambda item: item["path"])
     totals["memory_inventory"].sort(key=lambda item: item["path"])
     totals["latch_inventory"].sort(key=lambda item: item["path"])
+    totals["instance_ledger"].sort(
+        key=lambda item: (-item["ff_bits"], -item["memory_bits"], -item["mux_data_bits"], item["instance"])
+    )
     return totals
 
 
@@ -228,6 +276,21 @@ def analyze_mapped_netlist(path: Path, top: str) -> dict:
     top_key = _find_top_key(modules, top)
     mod = modules[top_key]
 
+    driven_bits: set[int] = set()
+    for port in (mod.get("ports") or {}).values():
+        if port.get("direction") in {"input", "inout"}:
+            for bit in port.get("bits") or []:
+                if isinstance(bit, int):
+                    driven_bits.add(bit)
+    for cell in (mod.get("cells") or {}).values():
+        port_dirs = cell.get("port_directions") or {}
+        conns = cell.get("connections") or {}
+        for pname, bits in conns.items():
+            if port_dirs.get(pname) in {"output", "inout"}:
+                for bit in bits:
+                    if isinstance(bit, int):
+                        driven_bits.add(bit)
+
     stuck_output_bits = 0
     undriven_output_bits = 0
     stuck_outputs: list[dict] = []
@@ -236,16 +299,23 @@ def analyze_mapped_netlist(path: Path, top: str) -> dict:
             continue
         bits = port.get("bits") or []
         const_bits = [b for b in bits if b in {"0", "1"}]
-        xz_bits = [b for b in bits if b in {"x", "z"}]
+        xz_bits = [
+            b for b in bits
+            if b in {"x", "z"} or (isinstance(b, int) and b not in driven_bits)
+        ]
         stuck_output_bits += len(const_bits)
         undriven_output_bits += len(xz_bits)
         if const_bits or xz_bits:
+            sample = "".join(
+                "U" if (isinstance(b, int) and b not in driven_bits) else str(b)
+                for b in bits[:8]
+            )
             stuck_outputs.append({
                 "port": _strip_slash(port_name),
                 "total_bits": len(bits),
                 "const_bits": len(const_bits),
                 "xz_bits": len(xz_bits),
-                "sample": "".join(str(b) for b in bits[:8]),
+                "sample": sample,
             })
 
     bit_to_name: dict[int, str] = {}
@@ -262,13 +332,6 @@ def analyze_mapped_netlist(path: Path, top: str) -> dict:
             if isinstance(bit, int) and bit not in bit_to_name:
                 bit_to_name[bit] = clean_name
 
-    clock_bits: set[int] = set()
-    for port_name, port in (mod.get("ports") or {}).items():
-        if port.get("direction") == "input" and "clk" in port_name.lower():
-            for bit in port.get("bits") or []:
-                if isinstance(bit, int):
-                    clock_bits.add(bit)
-
     bit_loads: Counter[int] = Counter()
     for cell in (mod.get("cells") or {}).values():
         port_dirs = cell.get("port_directions") or {}
@@ -279,7 +342,7 @@ def analyze_mapped_netlist(path: Path, top: str) -> dict:
             if pname.upper() in CLOCK_PIN_NAMES:
                 continue
             for bit in bits:
-                if isinstance(bit, int) and bit not in clock_bits:
+                if isinstance(bit, int):
                     bit_loads[bit] += 1
 
     net_max: dict[str, int] = defaultdict(int)

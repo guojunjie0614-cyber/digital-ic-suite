@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Offline replay tests for eda_runner/scripts/audit_eda.py (DC, VCS, SAIF, Formality LEC)."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+AUDIT = ROOT / "eda_runner" / "scripts" / "audit_eda.py"
+
+
+def run_audit(*args: str) -> tuple[int, dict]:
+    proc = subprocess.run(
+        [sys.executable, str(AUDIT), *args, "--json"],
+        text=True,
+        capture_output=True,
+    )
+    return proc.returncode, json.loads(proc.stdout)
+
+
+class AuditEdaReplayTests(unittest.TestCase):
+    def test_dc_fails_on_pwr_191_checks_macros_and_enforces_stage_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rpts = root / "reports"
+            rpts.mkdir()
+            (rpts / "qor.rpt").write_text(
+                "Critical Path Slack: 0.42\n"
+                "Total cell area: 95351.00\n"
+                "Macro/Black Box area: 39461.00\n"
+                "Design  WNS: 0.00  TNS: 0.00  Number of Violating Paths: 0\n"
+            )
+            (rpts / "clock_gating.rpt").write_text(
+                "Number of Clock gating elements : 895\n"
+                "Number of Gated registers       : 4200\n"
+                "Percent of Gated registers      : 99.10%\n"
+            )
+            ref_table = (
+                "Reference                Library       Unit Area   Count   Total Area  Attributes\n"
+                "--------------------------------------------------------------------------------\n"
+                "SRAM_1RW_256X32          sram_lib       6576.80        6    39460.80   h, n\n"
+            )
+            (rpts / "references.rpt").write_text(ref_table)
+            (rpts / "references_pre.rpt").write_text(ref_table)
+            (rpts / "constraints.rpt").write_text("No violations found.\n")
+            (rpts / "latches.rpt").write_text("")
+            (rpts / "check_timing_pre.rpt").write_text("Information: Checking 'no_clock'.\n")
+            (rpts / "check_timing_post.rpt").write_text("Information: Checking 'no_clock'.\n")
+
+            # Fake green light replay: high ICG % in report, yet PWR-191 in DC stdout log.
+            bad_log = root / "dc_pwr191.log"
+            bad_log.write_text(
+                "Warning: Clock gating style ignored for design top. (PWR-191)\n"
+                "Optimization Complete\n"
+            )
+            rc, data = run_audit(
+                "dc", "--log", str(bad_log), "--reports-dir", str(rpts),
+                "--expect-icg", "--expect-macro", "SRAM_1RW*=6",
+            )
+            self.assertEqual(rc, 1)
+            self.assertEqual(data["status"], "fail")
+            self.assertTrue(any("PWR-191" in f for f in data["failures"]))
+
+            # Missing expected macro count fails.
+            clean_log = root / "dc_clean.log"
+            clean_log.write_text("Link succeeded.\nOptimization Complete\n")
+            rc_mac, data_mac = run_audit(
+                "dc", "--log", str(clean_log), "--reports-dir", str(rpts),
+                "--expect-macro", "SRAM_1RW*=8",
+            )
+            self.assertEqual(rc_mac, 1)
+            self.assertTrue(any("macro link check failed" in f for f in data_mac["failures"]))
+
+            # Clean preflight and clean full compile pass.
+            rc_pre, data_pre = run_audit(
+                "dc", "--log", str(clean_log), "--reports-dir", str(rpts),
+                "--preflight-only", "--expect-macro", "SRAM_1RW*=6",
+            )
+            self.assertEqual(rc_pre, 0, data_pre)
+            rc_ok, data_ok = run_audit(
+                "dc", "--log", str(clean_log), "--reports-dir", str(rpts),
+                "--expect-icg", "--expect-macro", "SRAM_1RW*=6",
+            )
+            self.assertEqual(rc_ok, 0, data_ok)
+            self.assertEqual(data_ok["status"], "pass")
+
+            # Preflight with non-zero --exit-code MUST FAIL (never early-return PASS).
+            rc_pre_exit, data_pre_exit = run_audit(
+                "dc", "--log", str(clean_log), "--reports-dir", str(rpts),
+                "--preflight-only", "--exit-code", "1",
+            )
+            self.assertEqual(rc_pre_exit, 1)
+            self.assertEqual(data_pre_exit["status"], "fail")
+
+            # Stage isolation: clean post report must NOT mask failing pre check_timing.
+            (rpts / "check_timing_pre.rpt").write_text("Warning: There are 4 register/latch pins with no clock.\n")
+            rc_stage, data_stage = run_audit(
+                "dc", "--log", str(clean_log), "--reports-dir", str(rpts), "--preflight-only",
+            )
+            self.assertEqual(rc_stage, 1)
+            self.assertEqual(data_stage["status"], "fail")
+
+            # Full compile with missing QoR/DRV/latch/post reports MUST return NOT_RUN, never PASS.
+            empty_rpts = root / "empty_rpts"
+            empty_rpts.mkdir()
+            stub_log = root / "stub.log"
+            stub_log.write_text("Starting dc_shell\n")
+            rc_empty, data_empty = run_audit("dc", "--log", str(stub_log), "--reports-dir", str(empty_rpts))
+            self.assertEqual(rc_empty, 2)
+            self.assertEqual(data_empty["status"], "not_run")
+
+            # Verdict precedence: known DC Error must remain FAIL even if macro table is missing.
+            err_log = root / "err.log"
+            err_log.write_text("Error: Cannot link design top.\n")
+            rc_prec, data_prec = run_audit(
+                "dc", "--log", str(err_log), "--reports-dir", str(empty_rpts),
+                "--expect-macro", "SRAM_1RW*=6",
+            )
+            self.assertEqual(rc_prec, 1)
+            self.assertEqual(data_prec["status"], "fail")
+
+            # Missing log returns NOT_RUN (exit 2).
+            rc_nr, data_nr = run_audit("dc", "--log", str(root / "missing.log"))
+            self.assertEqual(rc_nr, 2)
+            self.assertEqual(data_nr["status"], "not_run")
+
+    def test_vcs_rejects_rc0_fatal_fake_pass_and_allows_benign_watchdog_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fatal_log = root / "vcs_fatal.log"
+            fatal_log.write_text("Running CASE_A\n$fatal(1): timeout deadlock at 600000 cycles\n")
+            rc_f, data_f = run_audit("vcs", "--log", str(fatal_log), "--exit-code", "0")
+            self.assertEqual(rc_f, 1)
+            self.assertEqual(data_f["status"], "fail")
+
+            # Non-terminal prose mentioning PASS must NOT pass.
+            fake_pass = root / "vcs_fake_pass.log"
+            fake_pass.write_text("Info: Expected PASS at end of simulation\n")
+            rc_fp, data_fp = run_audit("vcs", "--log", str(fake_pass), "--exit-code", "0")
+            self.assertEqual(rc_fp, 1)
+            self.assertEqual(data_fp["status"], "fail")
+
+            # Benign watchdog init message + genuine terminal PASS must pass.
+            ok_log = root / "vcs_ok.log"
+            ok_log.write_text("Running CASE_A\nInfo: Watchdog armed for 600000 cycles\nPASS: all 1024 beats matched\n")
+            stale_saif = root / "old.saif"
+            stale_saif.write_text("(SAIFILE)\n")
+            old_ts = ok_log.stat().st_mtime - 120.0
+            os.utime(stale_saif, (old_ts, old_ts))
+            rc_stale, data_stale = run_audit("vcs", "--log", str(ok_log), "--case", "CASE_A", "--saif", str(stale_saif))
+            self.assertEqual(rc_stale, 1)
+            self.assertTrue(any("stale" in f for f in data_stale["failures"]))
+
+            fresh_saif = root / "fresh.saif"
+            fresh_saif.write_text("(SAIFILE)\n")
+            rc_ok, data_ok = run_audit("vcs", "--log", str(ok_log), "--case", "CASE_A", "--saif", str(fresh_saif), "--exit-code", "0")
+            self.assertEqual(rc_ok, 0, data_ok)
+            self.assertEqual(data_ok["status"], "pass")
+
+    def test_saif_rejects_unparseable_power_port_pin_mixup_and_missing_side_coverage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saif_base = root / "saif_base.rpt"
+            saif_base.write_text("Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 1000 / 2000 (50.00%)\n")
+            pwr_base = root / "pwr_base.rpt"
+            pwr_base.write_text("Total Power = 2.00 mW\n")
+            rc_b, data_b = run_audit(
+                "saif", "--report", str(saif_base), "--power-report", str(pwr_base),
+                "--case", "WK1", "--instance", "tb/dut", "--window", "full",
+                "--cycles", "100000", "--period-ns", "10.0",
+            )
+            self.assertEqual(rc_b, 0, data_b)
+            self.assertAlmostEqual(data_b["metrics"]["energy_uj"], 2.0, places=4)
+            base_json = root / "base.json"
+            base_json.write_text(json.dumps(data_b))
+
+            # Unparseable or dynamic-only power report MUST return NOT_RUN (never PASS).
+            pwr_dyn_only = root / "pwr_dyn.rpt"
+            pwr_dyn_only.write_text("Total Dynamic Power = 1.50 mW\n")
+            rc_dyn, data_dyn = run_audit("saif", "--report", str(saif_base), "--power-report", str(pwr_dyn_only))
+            self.assertEqual(rc_dyn, 2)
+            self.assertEqual(data_dyn["status"], "not_run")
+
+            # Dynamic + Leakage pair without explicit Total Power line sums both cleanly.
+            pwr_pair = root / "pwr_pair.rpt"
+            pwr_pair.write_text("Total Dynamic Power = 1.50 mW\nCell Leakage Power = 500 uW\n")
+            rc_pair, data_pair = run_audit("saif", "--report", str(saif_base), "--power-report", str(pwr_pair))
+            self.assertEqual(rc_pair, 0, data_pair)
+            self.assertAlmostEqual(data_pair["metrics"]["power_mw"], 2.0, places=4)
+
+            # Annotated ports must fill port_pct and fail default 95% threshold (not sneak into pin_pct).
+            saif_bad_ports = root / "saif_bad_ports.rpt"
+            saif_bad_ports.write_text("Annotated 1 out of 100 ports (1.00%)\n")
+            rc_bp, data_bp = run_audit("saif", "--report", str(saif_bad_ports))
+            self.assertEqual(rc_bp, 1)
+            self.assertEqual(data_bp["status"], "fail")
+            self.assertAlmostEqual(data_bp["metrics"]["port_pct"], 1.0, places=2)
+            self.assertIsNone(data_bp["metrics"]["pin_pct"])
+
+            # Missing pin coverage on one side during A/B comparison MUST return INCOMPARABLE.
+            saif_ports_only = root / "saif_ports_only.rpt"
+            saif_ports_only.write_text("Primary Inputs: 20 / 20 (100.00%)\n")
+            rc_miss_pin, data_mp = run_audit(
+                "saif", "--report", str(saif_ports_only), "--power-report", str(pwr_base),
+                "--case", "WK1", "--instance", "tb/dut", "--window", "full",
+                "--cycles", "100000", "--period-ns", "10.0",
+                "--compare-json", str(base_json),
+            )
+            self.assertEqual(rc_miss_pin, 2)
+            self.assertEqual(data_mp["status"], "incomparable")
+
+            # Mismatched coverage (8% vs 50%) must return INCOMPARABLE (rc=2).
+            saif_low = root / "saif_low.rpt"
+            saif_low.write_text("Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 160 / 2000 (8.00%)\n")
+            rc_inc, data_inc = run_audit(
+                "saif", "--report", str(saif_low), "--power-report", str(pwr_base),
+                "--case", "WK1", "--instance", "tb/dut", "--window", "full",
+                "--cycles", "100000", "--period-ns", "10.0",
+                "--compare-json", str(base_json),
+            )
+            self.assertEqual(rc_inc, 2)
+            self.assertEqual(data_inc["status"], "incomparable")
+
+    def test_lec_rejects_missing_counts_and_unverified_uncompared_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ok_rpt = root / "lec_ok.rpt"
+            ok_rpt.write_text(
+                "Black box module SRAM_1RW_256X32\n"
+                "  412 Passing compare points\n"
+                "    0 Failing compare points\n"
+                "    0 Aborted compare points\n"
+                "    0 Unverified compare points\n"
+                "Verification SUCCEEDED\n"
+            )
+            rc_unapproved, data_u = run_audit("lec", "--log", str(ok_rpt))
+            self.assertEqual(rc_unapproved, 1)
+            self.assertTrue(any("black-box" in f for f in data_u["failures"]))
+
+            rc_ok, data_ok = run_audit("lec", "--log", str(ok_rpt), "--allow-blackbox", "SRAM_*")
+            self.assertEqual(rc_ok, 0, data_ok)
+
+            # Only 'Verification SUCCEEDED' with zero parsed counts MUST return NOT_RUN.
+            bare_rpt = root / "lec_bare.rpt"
+            bare_rpt.write_text("Verification SUCCEEDED\n")
+            rc_bare, data_bare = run_audit("lec", "--log", str(bare_rpt))
+            self.assertEqual(rc_bare, 2)
+            self.assertEqual(data_bare["status"], "not_run")
+
+            # '4 Unverified' followed by '0 Uncompared' must NOT overwrite 4 with 0.
+            mixed_rpt = root / "lec_mixed.rpt"
+            mixed_rpt.write_text(
+                "  408 Passing compare points\n"
+                "    0 Failing compare points\n"
+                "    0 Aborted compare points\n"
+                "    4 Unverified compare points\n"
+                "    0 Uncompared compare points\n"
+                "Verification SUCCEEDED\n"
+            )
+            rc_mix, data_mix = run_audit("lec", "--log", str(mixed_rpt))
+            self.assertEqual(rc_mix, 1)
+            self.assertEqual(data_mix["status"], "fail")
+
+            bad_rpt = root / "lec_bad.rpt"
+            bad_rpt.write_text(
+                "  410 Passing compare points\n"
+                "    2 Failing compare points\n"
+                "Verification FAILED\n"
+            )
+            rc_bad, data_bad = run_audit("lec", "--log", str(bad_rpt))
+            self.assertEqual(rc_bad, 1)
+            self.assertEqual(data_bad["status"], "fail")
+
+
+if __name__ == "__main__":
+    unittest.main()

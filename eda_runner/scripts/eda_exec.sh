@@ -68,7 +68,7 @@ wrap_bash() {
 }
 
 set +e
-"${transport[@]}" "$(wrap_bash "$remote_script")"
+"${transport[@]}" "$(wrap_bash "$remote_script")" </dev/null
 rc=$?
 set -e
 [[ $rc -eq 0 ]] || echo "EDA COMMAND FAILED: $tool@$TARGET_NAME exited $rc" >&2

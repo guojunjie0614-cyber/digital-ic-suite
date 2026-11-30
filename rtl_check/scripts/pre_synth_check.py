@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import re
@@ -21,12 +22,15 @@ sys.dont_write_bytecode = True
 from flist_parser import Filelist, parse_filelist, resolve_library_files  # noqa: E402
 from netlist_qor import analyze_mapped_netlist, summarize_netlist  # noqa: E402
 from qor_budget import check_budget, compare_baseline, load_yaml  # noqa: E402
+from sv_static_guards import run_static_guards  # noqa: E402
 
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 PARAM_VALUE = re.compile(r"[A-Za-z0-9_.$'+:/?\-]+")
 LTP_RE = re.compile(r"Longest topological path .*?\(length=(\d+)\)")
 SCC_RE = re.compile(r"Found (\d+) SCCs\.")
+CHECK_FOUND_RE = re.compile(r"Found and reported\s+(\d+)\s+problems\.", re.IGNORECASE)
+MULTI_DRIVER_RE = re.compile(r"multiple conflicting drivers for\b", re.IGNORECASE)
 
 FATAL_VERILATOR_WARNINGS = (
     "-Werror-LATCH",
@@ -48,6 +52,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--top", required=True, help="top module name")
     parser.add_argument("--filelist", "-f", required=True, help="RTL filelist (.f)")
+    parser.add_argument("--base-dir", help="base directory for resolving relative paths inside -f (defaults to filelist dir or cwd)")
     parser.add_argument("--out-dir", default="build/rtl_check", help="artifact/history directory")
     parser.add_argument("--param", "-G", action="append", default=[], metavar="NAME=VALUE")
     parser.add_argument("--budget", help="optional qor_budget.yaml for structural & QoR limits")
@@ -55,6 +60,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-auto-baseline", action="store_true", help="disable auto-diff against previous run in --out-dir")
     parser.add_argument("--strict-lint", action="store_true", help="treat all Verilator lint warnings as fatal")
     parser.add_argument("--skip-lint", action="store_true", help="skip RTL lint")
+    parser.add_argument("--skip-static-guards", action="store_true",
+                        help="skip cross-tool SV static guards (impure continuous-assign functions, RTL inline init, casex/full_case)")
+    parser.add_argument("--static-only", action="store_true",
+                        help="fast <=1s source-only static guard pass (skips Verilator/Yosys elaboration)")
+    parser.add_argument("--allow-latch", action="append", default=[], metavar="GLOB",
+                        help="allow intentional latch matching path/instance/module glob (repeatable)")
     parser.add_argument("--sv2v", choices=("auto", "on", "off"), default="auto",
                         help="sv2v bridge mode for complex SV (default: auto fallback if installed)")
     parser.add_argument("--style", choices=("auto", "on", "off"), default="auto",
@@ -231,6 +242,100 @@ def _run_sv2v(sv2v_exe: str, inputs: Filelist, sources: list[Path], out: Path, p
     return True, lowered
 
 
+def collect_yosys_metrics(netlist: Path, pre_netlist: Path, mapped_netlist: Path,
+                          word_ltp: Path, gate_ltp: Path, scc_rpt: Path, top: str,
+                          check_rpt: Path | None = None) -> dict:
+    qor = summarize_netlist(netlist, top)
+    missing_reports: list[str] = []
+
+    pre_ff_bits: int | None = None
+    if pre_netlist.is_file():
+        try:
+            pre_ff_bits = summarize_netlist(pre_netlist, top)["ff_bits"]
+        except (OSError, ValueError, KeyError, TypeError):
+            missing_reports.append("pre_opt_netlist")
+    else:
+        missing_reports.append("pre_opt_netlist")
+
+    if mapped_netlist.is_file():
+        try:
+            flat_info = analyze_mapped_netlist(mapped_netlist, top)
+        except (OSError, ValueError, KeyError, TypeError):
+            missing_reports.append("mapped_netlist")
+            flat_info = {
+                "stuck_output_bits": None,
+                "undriven_output_bits": None,
+                "stuck_outputs": None,
+                "max_fanout": None,
+                "fanout_top": None,
+            }
+    else:
+        missing_reports.append("mapped_netlist")
+        flat_info = {
+            "stuck_output_bits": None,
+            "undriven_output_bits": None,
+            "stuck_outputs": None,
+            "max_fanout": None,
+            "fanout_top": None,
+        }
+
+    w_matches = LTP_RE.findall(word_ltp.read_text(errors="replace")) if word_ltp.is_file() else []
+    g_matches = LTP_RE.findall(gate_ltp.read_text(errors="replace")) if gate_ltp.is_file() else []
+    scc_matches = SCC_RE.findall(scc_rpt.read_text(errors="replace")) if scc_rpt.is_file() else []
+
+    if w_matches:
+        word_depth: int | None = max(int(x) for x in w_matches)
+    else:
+        word_depth = None
+        missing_reports.append("word_ltp")
+
+    if g_matches:
+        gate_depth: int | None = max(int(x) for x in g_matches)
+    else:
+        gate_depth = None
+        missing_reports.append("gate_ltp")
+
+    if scc_matches:
+        comb_loops: int | None = sum(int(x) for x in scc_matches)
+    else:
+        comb_loops = None
+        missing_reports.append("scc_loops")
+
+    multi_driver_nets: int | None = 0
+    if check_rpt is not None:
+        if check_rpt.is_file():
+            chk_text = check_rpt.read_text(errors="replace")
+            if CHECK_FOUND_RE.search(chk_text):
+                multi_driver_nets = len(MULTI_DRIVER_RE.findall(chk_text))
+            else:
+                multi_driver_nets = None
+                missing_reports.append("check_rpt")
+        else:
+            multi_driver_nets = None
+            missing_reports.append("check_rpt")
+
+    if pre_ff_bits is None:
+        pruned_ff_bits: int | None = None
+        pruned_ff_pct: float | None = None
+    else:
+        pruned_ff_bits = max(0, pre_ff_bits - qor["ff_bits"])
+        pruned_ff_pct = round((pruned_ff_bits / pre_ff_bits * 100.0) if pre_ff_bits > 0 else 0.0, 1)
+
+    qor.update({
+        "word_depth": word_depth,
+        "gate_depth": gate_depth,
+        "comb_loops": comb_loops,
+        "multi_driver_nets": multi_driver_nets,
+        "pre_opt_ff_bits": pre_ff_bits,
+        "pruned_ff_bits": pruned_ff_bits,
+        "pruned_ff_pct": pruned_ff_pct,
+        "missing_reports": missing_reports,
+        **flat_info,
+    })
+    qor["logic_depth"] = qor["word_depth"]
+    return qor
+
+
 def _execute_yosys(yosys: str, read_cmd: list[str], hier_cmd: list[str], top: str,
                    params: dict[str, str], out: Path, project: Path,
                    log_path: Path, apply_params: bool) -> tuple[int, dict | None]:
@@ -238,9 +343,14 @@ def _execute_yosys(yosys: str, read_cmd: list[str], hier_cmd: list[str], top: st
     pre_netlist = out / "pre_opt_netlist.json"
     netlist = out / "elaborated.json"
     mapped_netlist = out / "mapped_flat.json"
+    check_rpt = out / "check.rpt"
     word_ltp = out / "word_ltp.rpt"
     gate_ltp = out / "gate_ltp.rpt"
     scc_rpt = out / "scc_loops.rpt"
+
+    for stale in (pre_netlist, netlist, mapped_netlist, check_rpt, word_ltp, gate_ltp, scc_rpt):
+        if stale.exists():
+            stale.unlink()
 
     # Yosys runs inside `out` and writes outputs by bare file name. Older Yosys
     # releases (e.g. 0.52) keep the quotes of `tee -o "path"` as part of the
@@ -253,7 +363,8 @@ def _execute_yosys(yosys: str, read_cmd: list[str], hier_cmd: list[str], top: st
         " ".join(hier_cmd),
         "proc",
         f"write_json {pre_netlist.name}",
-        "opt; memory -nomap; opt; check",
+        "opt; memory -nomap; opt",
+        f"tee -o {check_rpt.name} check",
         f"write_json {netlist.name}",
         "flatten; opt",
         f"tee -o {scc_rpt.name} scc",
@@ -268,36 +379,9 @@ def _execute_yosys(yosys: str, read_cmd: list[str], hier_cmd: list[str], top: st
     if rc != 0 or not netlist.is_file():
         return rc, None
 
-    qor = summarize_netlist(netlist, top)
-    pre_ff_bits = qor["ff_bits"]
-    if pre_netlist.is_file():
-        try:
-            pre_ff_bits = summarize_netlist(pre_netlist, top)["ff_bits"]
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
-
-    flat_info = {"stuck_output_bits": 0, "undriven_output_bits": 0, "stuck_outputs": [],
-                 "max_fanout": 0, "fanout_top": []}
-    if mapped_netlist.is_file():
-        flat_info = analyze_mapped_netlist(mapped_netlist, top)
-
-    w_matches = LTP_RE.findall(word_ltp.read_text(errors="replace")) if word_ltp.exists() else []
-    g_matches = LTP_RE.findall(gate_ltp.read_text(errors="replace")) if gate_ltp.exists() else []
-    scc_matches = SCC_RE.findall(scc_rpt.read_text(errors="replace")) if scc_rpt.exists() else []
-
-    pruned_ff_bits = max(0, pre_ff_bits - qor["ff_bits"])
-    pruned_ff_pct = (pruned_ff_bits / pre_ff_bits * 100.0) if pre_ff_bits > 0 else 0.0
-
-    qor.update({
-        "word_depth": max((int(x) for x in w_matches), default=0),
-        "gate_depth": max((int(x) for x in g_matches), default=0),
-        "comb_loops": sum(int(x) for x in scc_matches),
-        "pre_opt_ff_bits": pre_ff_bits,
-        "pruned_ff_bits": pruned_ff_bits,
-        "pruned_ff_pct": round(pruned_ff_pct, 1),
-        **flat_info,
-    })
-    qor["logic_depth"] = qor["word_depth"]
+    qor = collect_yosys_metrics(
+        netlist, pre_netlist, mapped_netlist, word_ltp, gate_ltp, scc_rpt, top, check_rpt=check_rpt
+    )
     return rc, qor
 
 
@@ -407,25 +491,91 @@ def format_delta(row: dict) -> str:
     return f"{sign}{delta} ({pct_str})"
 
 
+def _has_valid_int_limit(limits: dict, key: str) -> bool:
+    val = limits.get(key)
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def evaluate_structural_gate(qor: dict, budget: dict | None, allow_latches: list[str]) -> list[str]:
+    """Enforce default silicon-safety structural gates even when --budget is omitted."""
+    failures: list[str] = []
+    missing = list(qor.get("missing_reports") or [])
+    if missing:
+        failures.append(f"missing required Yosys report(s): {', '.join(missing)} (NOT_RUN)")
+
+    waived_bits = 0
+    unwaived_bits = 0
+    for item in qor.get("latch_inventory") or []:
+        width = int(item.get("width", 0))
+        fields = (str(item.get("path", "")), str(item.get("instance", "")), str(item.get("module", "")))
+        if allow_latches and any(fnmatch.fnmatchcase(val, pat) for pat in allow_latches for val in fields):
+            waived_bits += width
+        else:
+            unwaived_bits += width
+    if not qor.get("latch_inventory") and (qor.get("latch_bits") or 0) > 0:
+        unwaived_bits = int(qor["latch_bits"])
+    qor["waived_latch_bits"] = waived_bits
+    qor["unwaived_latch_bits"] = unwaived_bits
+
+    limits = (budget.get("limits") or budget.get("audit") or {}) if isinstance(budget, dict) else {}
+    if not isinstance(limits, dict):
+        limits = {}
+
+    if unwaived_bits > 0 and not _has_valid_int_limit(limits, "latch_bits_max"):
+        failures.append(f"unwaived inferred latch bits detected ({unwaived_bits} bits)")
+    comb_loops = qor.get("comb_loops")
+    if comb_loops is not None and comb_loops > 0 and not _has_valid_int_limit(limits, "comb_loops_max"):
+        failures.append(f"combinational loop(s) detected (comb_loops={comb_loops})")
+    multi_drv = qor.get("multi_driver_nets")
+    if multi_drv is not None and multi_drv > 0:
+        failures.append(f"multiple conflicting driver(s) detected by Yosys check ({multi_drv})")
+    undriven = qor.get("undriven_output_bits")
+    if undriven is not None and undriven > 0 and not _has_valid_int_limit(limits, "undriven_output_bits_max"):
+        failures.append(f"undriven top output bit(s) detected (undriven_output_bits={undriven})")
+    return failures
+
+
 def print_human_report(summary: dict, out_dir: Path) -> None:
     top = summary["top"]
+    mode = summary.get("mode", "full")
     gate_status = summary["gate"]["status"].upper()
     l_info = summary["tools"]["lint"]
+    g_info = summary["tools"].get("static_guards") or {}
     y_info = summary["tools"]["yosys"]
     s_info = summary["tools"].get("verible") or {}
     lint_label = l_info.get("tool", "lint").capitalize()
+    guard_str = (
+        f" | Static Guards: {g_info['status'].upper()}"
+        + (f" ({len(g_info.get('findings', []))} findings)" if g_info.get("findings") else "")
+        if g_info.get("status")
+        else ""
+    )
     style_str = (
         f" | Style (Verible): {s_info.get('findings', 0)} notes"
         if s_info.get("status") == "advisory"
         else ""
     )
-    print(f"=== Pre-Synthesis RTL Check: {top} [{gate_status}] ===")
-    print(
-        f"Lint ({lint_label}): {l_info['status'].upper()}"
-        + (f" ({l_info.get('warnings', 0)} warnings)" if l_info.get("warnings") is not None else "")
-        + f" | Elab/Synth (Yosys/{y_info.get('mode', 'native')}): {y_info['status'].upper()}"
-        + style_str
-    )
+    mode_tag = " [STATIC-ONLY]" if mode == "static-only" else ""
+    print(f"=== Pre-Synthesis RTL Check: {top}{mode_tag} [{gate_status}] ===")
+    if mode == "static-only":
+        print(
+            f"Static Guards: {g_info.get('status', 'not_run').upper()} "
+            f"({g_info.get('files_checked', 0)} files, {len(g_info.get('findings', []))} findings; "
+            f"raw source scan, no macro/ifdef expansion) | Lint: NOT_RUN | Yosys: NOT_RUN"
+        )
+    else:
+        print(
+            f"Lint ({lint_label}): {l_info['status'].upper()}"
+            + (f" ({l_info.get('warnings', 0)} warnings)" if l_info.get("warnings") is not None else "")
+            + guard_str
+            + f" | Elab/Synth (Yosys/{y_info.get('mode', 'native')}): {y_info['status'].upper()}"
+            + style_str
+        )
+
+    if g_info.get("findings"):
+        print("\nCross-Tool Static Guard Failures:")
+        for item in g_info["findings"][:10]:
+            print(f"  STATIC FAIL [{item['rule']}] {item['file']}:{item['line']}: {item['message']}")
 
     qor = summary.get("qor")
     trend = summary.get("baseline")
@@ -436,21 +586,23 @@ def print_human_report(summary: dict, out_dir: Path) -> None:
             print(f"  YOSYS ({y_info.get('version') or 'unknown version'}): {y_info['error']}")
         if y_info.get("hint"):
             print(f"  HINT: {y_info['hint']}")
-        print(f"Logs: {out_dir}")
+        print(f"Artifacts: {out_dir / 'qor_summary.json'}")
         return
 
-    if qor.get("latch_bits", 0) > 0:
-        latch_paths = ", ".join(item["path"] for item in qor.get("latch_inventory", [])[:5])
-        print(f"  WARNING: {qor['latch_bits']} latch bits inferred! ({latch_paths})")
-    if qor.get("comb_loops", 0) > 0:
-        print(f"  WARNING: {qor['comb_loops']} combinational loop(s) (SCC) detected!")
-    if qor.get("stuck_output_bits", 0) > 0 or qor.get("undriven_output_bits", 0) > 0:
-        ports = ", ".join(f"{item['port']}={item['sample']}" for item in qor.get("stuck_outputs", [])[:5])
-        print(
-            f"  CRITICAL (Dead-Logic Guard): {qor.get('stuck_output_bits', 0)} constant-tied / "
-            f"{qor.get('undriven_output_bits', 0)} undriven top output bit(s)! ({ports})"
-        )
-    if qor.get("pre_opt_ff_bits", 0) >= 8 and qor.get("pruned_ff_pct", 0.0) >= 50.0:
+    if qor.get("missing_reports"):
+        print(f"  CRITICAL: Missing required Yosys report(s): {', '.join(qor['missing_reports'])} (NOT_RUN)")
+    if (qor.get("unwaived_latch_bits", qor.get("latch_bits") or 0)) > 0:
+        latch_paths = ", ".join(item["path"] for item in (qor.get("latch_inventory") or [])[:5])
+        print(f"  FAIL: {qor['unwaived_latch_bits']} unwaived latch bit(s) inferred! ({latch_paths})")
+    if (qor.get("comb_loops") or 0) > 0:
+        print(f"  FAIL: {qor['comb_loops']} combinational loop(s) (SCC) detected!")
+    if (qor.get("undriven_output_bits") or 0) > 0:
+        ports = ", ".join(f"{item['port']}={item['sample']}" for item in (qor.get("stuck_outputs") or [])[:5])
+        print(f"  FAIL: {qor['undriven_output_bits']} undriven top output bit(s) (x/z)! ({ports})")
+    if (qor.get("stuck_output_bits") or 0) > 0:
+        ports = ", ".join(f"{item['port']}={item['sample']}" for item in (qor.get("stuck_outputs") or [])[:5])
+        print(f"  CRITICAL (Dead-Logic Guard): {qor['stuck_output_bits']} constant-tied top output bit(s)! ({ports})")
+    if (qor.get("pre_opt_ff_bits") or 0) >= 8 and (qor.get("pruned_ff_pct") or 0.0) >= 50.0:
         print(
             f"  CRITICAL (Pruned-FF Guard): {qor['pruned_ff_bits']}/{qor['pre_opt_ff_bits']} FF bits "
             f"({qor['pruned_ff_pct']}%) folded away during opt — check enable/valid polarity!"
@@ -458,8 +610,10 @@ def print_human_report(summary: dict, out_dir: Path) -> None:
 
     labels = [
         ("ff_bits", "FF bits"),
+        ("reset_ff_bits", "Reset FF bits"),
         ("latch_bits", "Latch bits"),
         ("comb_loops", "Comb loops (SCC)"),
+        ("undriven_output_bits", "Undriven output bits"),
         ("stuck_output_bits", "Stuck output bits"),
         ("max_fanout", "Max non-clk fanout"),
         ("memory_bits", "Memory bits"),
@@ -473,6 +627,10 @@ def print_human_report(summary: dict, out_dir: Path) -> None:
         ("shift", "Op: shift"),
         ("divide_mod", "Op: div/mod"),
     ]
+    hide_zero = {
+        "multiply", "compare", "shift", "divide_mod", "memory_bits", "memory_objects",
+        "latch_bits", "comb_loops", "stuck_output_bits", "undriven_output_bits",
+    }
 
     if trend and trend.get("metrics"):
         by_name = {r["metric"]: r for r in trend["metrics"]}
@@ -486,24 +644,39 @@ def print_human_report(summary: dict, out_dir: Path) -> None:
                 continue
             cur = r["current"]
             prev = r["baseline"]
-            if key in {"multiply", "compare", "shift", "divide_mod", "memory_bits",
-                       "memory_objects", "latch_bits", "comb_loops", "stuck_output_bits"} and not cur and not prev:
+            if key in hide_zero and cur == 0 and (prev in (None, 0)):
                 continue
-            prev_s = "-" if prev is None else str(prev)
-            cur_s = "-" if cur is None else str(cur)
+            prev_s = "NOT_RUN" if prev is None else str(prev)
+            cur_s = "NOT_RUN" if cur is None else str(cur)
             print(f"  {title:<22} {prev_s:>10} {cur_s:>10} {format_delta(r):>18}")
     else:
         ops = qor.get("operator_groups", {})
         print(f"\n  {'Metric':<22} {'Value':>10}")
         print(f"  {'-'*22} {'-'*10}")
         for key, title in labels:
-            val = qor.get(key, ops.get(key, 0))
-            if key in {"multiply", "compare", "shift", "divide_mod", "memory_bits",
-                       "memory_objects", "latch_bits", "comb_loops", "stuck_output_bits"} and not val:
+            val = qor[key] if key in qor else ops.get(key)
+            if key in hide_zero and val == 0:
                 continue
-            print(f"  {title:<22} {str(val):>10}")
+            val_s = "NOT_RUN" if val is None else str(val)
+            print(f"  {title:<22} {val_s:>10}")
 
-    if qor.get("fanout_top") and qor.get("max_fanout", 0) >= 32:
+    ledger = qor.get("instance_ledger") or []
+    if ledger:
+        print("\nInstance Hardware Ledger (top 10 by FF/Mem):")
+        print(f"  {'Instance':<32} {'Module':<20} {'FF(Rst)':>11} {'Latch':>5} {'MemBits':>8} {'Mul':>4} {'Shf':>4} {'MuxBits':>8}")
+        print(f"  {'-'*32} {'-'*20} {'-'*11} {'-'*5} {'-'*8} {'-'*4} {'-'*4} {'-'*8}")
+        for row in ledger[:10]:
+            inst_s = row["instance"][-32:]
+            mod_s = row["module"][:20]
+            ff_s = f"{row['ff_bits']}({row['reset_ff_bits']})"
+            ops_r = row.get("operators") or {}
+            print(
+                f"  {inst_s:<32} {mod_s:<20} {ff_s:>11} {row['latch_bits']:>5} "
+                f"{row['memory_bits']:>8} {ops_r.get('multiply', 0):>4} "
+                f"{ops_r.get('shift', 0):>4} {row['mux_data_bits']:>8}"
+            )
+
+    if qor.get("fanout_top") and (qor.get("max_fanout") or 0) >= 32:
         top_nets = ", ".join(f"{item['net']}({item['fanout']})" for item in qor["fanout_top"][:3])
         print(f"\nTop Fanout Nets: {top_nets}")
 
@@ -512,6 +685,11 @@ def print_human_report(summary: dict, out_dir: Path) -> None:
         print(f"\nQoR Budget Check: {b_res['status'].upper()} ({len(b_res['checks'])} rules)")
         for fail in b_res.get("failures", []):
             print(f"  BUDGET FAIL: {fail['name']} (actual={fail.get('actual')}, {fail.get('rule')}={fail.get('limit')} {fail.get('reason', '')})")
+
+    if summary["gate"]["failures"]:
+        print("\nGate Failures:")
+        for reason in summary["gate"]["failures"]:
+            print(f"  - {reason}")
 
     if summary["warnings"]:
         print(f"\nTop Warnings ({len(summary['warnings'])}):")
@@ -538,10 +716,12 @@ def append_history(out_dir: Path, summary: dict) -> None:
         "parameters": summary["build"]["config"]["parameters"],
         "lint_warnings": summary["tools"]["lint"].get("warnings", 0),
         "ff_bits": qor["ff_bits"],
+        "reset_ff_bits": qor.get("reset_ff_bits"),
         "latch_bits": qor["latch_bits"],
-        "comb_loops": qor.get("comb_loops", 0),
-        "stuck_output_bits": qor.get("stuck_output_bits", 0),
-        "max_fanout": qor.get("max_fanout", 0),
+        "comb_loops": qor.get("comb_loops"),
+        "undriven_output_bits": qor.get("undriven_output_bits"),
+        "stuck_output_bits": qor.get("stuck_output_bits"),
+        "max_fanout": qor.get("max_fanout"),
         "memory_bits": qor["memory_bits"],
         "gate_depth": qor["gate_depth"],
         "word_depth": qor["word_depth"],
@@ -559,30 +739,84 @@ def main() -> int:
         raise SystemExit(f"Invalid --top {args.top!r}")
 
     filelist_path = Path(args.filelist).expanduser().resolve()
-    project = filelist_path.parent
+    explicit_base = Path(args.base_dir).expanduser().resolve() if args.base_dir else None
     out = Path(args.out_dir).expanduser().resolve()
     out.mkdir(parents=True, exist_ok=True)
 
     summary_file = out / "qor_summary.json"
     prev_summary: dict | None = None
-    if args.baseline:
-        bpath = Path(args.baseline).expanduser().resolve()
-        if not bpath.is_file():
-            raise SystemExit(f"Missing baseline file: {bpath}")
-        prev_summary = json.loads(bpath.read_text())
-    elif not args.no_auto_baseline and summary_file.is_file():
-        try:
-            prev_summary = json.loads(summary_file.read_text())
-        except (OSError, json.JSONDecodeError):
-            prev_summary = None
+    if not args.static_only:
+        if args.baseline:
+            bpath = Path(args.baseline).expanduser().resolve()
+            if not bpath.is_file():
+                raise SystemExit(f"Missing baseline file: {bpath}")
+            prev_summary = json.loads(bpath.read_text())
+        elif not args.no_auto_baseline and summary_file.is_file():
+            try:
+                prev_summary = json.loads(summary_file.read_text())
+            except (OSError, json.JSONDecodeError):
+                prev_summary = None
 
-    inputs = parse_filelist(filelist_path)
+    inputs = parse_filelist(filelist_path, base_dir=explicit_base)
+    project = inputs.base_dir or filelist_path.parent
     params = parse_params(args.param)
+
+    if args.static_only:
+        sources = resolve_library_files(inputs.files, inputs.library_dirs, inputs.libexts)
+        guard_res = run_static_guards(sources, project)
+        source_rows = [{"path": relative(p, project), "digest": digest(p)} for p in sources if p.is_file()]
+        failures = []
+        if guard_res["status"] == "fail":
+            failures.append(f"cross-tool static guards failed ({len(guard_res['findings'])} finding(s))")
+        summary: dict = {
+            "format": FORMAT_VERSION,
+            "mode": "static-only",
+            "scope": "raw source scan (no macro/ifdef expansion)",
+            "top": args.top,
+            "tools": {
+                "lint": {"tool": "none", "status": "not_run", "warnings": None},
+                "static_guards": guard_res,
+                "verilator": {"status": "not_run", "warnings": None},
+                "verible": {"status": "not_run", "findings": None},
+                "yosys": {"status": "not_run", "mode": "none"},
+            },
+            "qor": None,
+            "build": {
+                "source_key": digest(source_rows),
+                "config": {
+                    "top": args.top,
+                    "parameters": params,
+                    "defines": inputs.defines,
+                    "sources": [relative(p, project) for p in inputs.files],
+                    "include_dirs": [relative(p, project) for p in inputs.include_dirs],
+                    "library_dirs": [relative(p, project) for p in inputs.library_dirs],
+                },
+                "source_files": source_rows,
+            },
+            "budget": None,
+            "baseline": None,
+            "warnings": [],
+            "gate": {"status": "fail" if failures else "pass", "failures": failures},
+        }
+        summary_file.write_text(json.dumps(summary, indent=2) + "\n")
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print_human_report(summary, out)
+        return 1 if failures else 0
+
     budget = load_yaml(Path(args.budget).expanduser().resolve()) if args.budget else None
 
     lint_res, sources = run_lint(inputs, args.top, params, out, project, args.skip_lint, args.strict_lint)
+    guard_res = (
+        {"status": "skipped", "files_checked": 0, "findings": []}
+        if (args.skip_lint or args.skip_static_guards)
+        else run_static_guards(sources, project)
+    )
     verible_res = run_verible_style(sources, out, project, args.style)
     yosys_res, qor = run_yosys(inputs, sources, args.top, params, out, project, args.sv2v)
+
+    structural_failures = evaluate_structural_gate(qor, budget, args.allow_latch) if qor is not None else []
 
     source_rows = [{"path": relative(p, project), "digest": digest(p)} for p in sources if p.is_file()]
     cur_config = {
@@ -596,13 +830,15 @@ def main() -> int:
 
     tools_block = {
         "lint": lint_res,
+        "static_guards": guard_res,
         "verilator": lint_res if lint_res.get("tool") == "verilator" else {"status": "missing", "warnings": 0},
         "verible": verible_res,
         "yosys": yosys_res,
     }
 
-    summary: dict = {
+    summary = {
         "format": FORMAT_VERSION,
+        "mode": "full",
         "top": args.top,
         "tools": tools_block,
         "qor": qor,
@@ -620,6 +856,9 @@ def main() -> int:
         trend["config_notes"] = config_diff_notes(prev_summary, cur_config)
         summary["baseline"] = trend
 
+    b_limits = (budget.get("limits") or budget.get("audit") or {}) if isinstance(budget, dict) else {}
+    has_reg_limits = isinstance(b_limits, dict) and bool(b_limits.get("regression_pct_max"))
+
     warnings: list[str] = []
     for log_name in ("verilator.log", "iverilog_lint.log", "yosys.log"):
         lp = out / log_name
@@ -629,15 +868,20 @@ def main() -> int:
                     warnings.append(f"{log_name}: {line.strip()}")
     summary["warnings"] = warnings[:80]
 
-    failures: list[str] = []
+    failures = []
     if lint_res["status"] == "fail":
         failures.append(f"{lint_res.get('tool', 'lint')} lint/elaboration failed")
+    if guard_res["status"] == "fail":
+        failures.append(f"cross-tool static guards failed ({len(guard_res['findings'])} finding(s))")
     if yosys_res["status"] == "fail":
         failures.append("yosys elaboration/synthesis failed")
     if yosys_res["status"] == "missing":
         failures.append("yosys not installed in PATH")
+    failures.extend(structural_failures)
     if summary.get("budget") and summary["budget"]["status"] == "fail":
         failures.append("QoR budget violated")
+    if has_reg_limits and summary.get("baseline") is None:
+        failures.append("regression_pct_max configured but no baseline available (NOT_RUN)")
     if summary.get("baseline") and summary["baseline"]["status"] == "fail":
         failures.append("baseline regression limit exceeded")
 

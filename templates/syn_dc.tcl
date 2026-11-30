@@ -17,6 +17,10 @@
 #   DC_SYNC_RESET_PORTS  Synchronous reset ports (timed normally; NEVER false-pathed!)
 #   DC_ASYNC_RESET_PORTS Asynchronous reset input ports (cuts external port async assertion path ONLY)
 #   DC_GATE_CLOCK        1 to enable ICG insertion via compile_ultra -gate_clock (default: 1)
+#   DC_NO_AUTOUNGROUP    1 to keep hierarchy with -no_autoungroup (default: 1; set 0 for max PPA compaction)
+#   DC_PREFLIGHT_ONLY    1 to stop after analyze/elaborate/link/SDC/check_timing/macro references (default: 0)
+#   DC_ICG_STYLE_ARGS    Optional args passed to set_clock_gating_style (e.g.
+#                        "-sequential_cell latch -positive_edge_logic {integrated} -control_point before -minimum_bitwidth 3 -max_fanout 64")
 
 proc require_env {name} {
   if {![info exists ::env($name)] || [string trim $::env($name)] eq ""} {
@@ -44,14 +48,18 @@ set OUT_LOAD   [require_env DC_OUT_LOAD]
 set IO_DELAY   [env_or DC_IO_DELAY [expr {0.2 * $CLK_PERIOD}]]
 set SYNC_RSTS  [env_or DC_SYNC_RESET_PORTS ""]
 set ASYNC_RSTS [env_or DC_ASYNC_RESET_PORTS ""]
-set SDC_FILE   [env_or DC_SDC_FILE ""]
-set GATE_CLK   [env_or DC_GATE_CLOCK 1]
+set SDC_FILE        [env_or DC_SDC_FILE ""]
+set GATE_CLK        [env_or DC_GATE_CLOCK 1]
+set NO_AUTOUNGROUP  [env_or DC_NO_AUTOUNGROUP 1]
+set PREFLIGHT_ONLY  [env_or DC_PREFLIGHT_ONLY 0]
+set ICG_STYLE_ARGS  [env_or DC_ICG_STYLE_ARGS ""]
 
 file mkdir work reports out
 define_design_lib WORK -path ./work
 
-# Record guidance for Formality LEC (mandatory when compile_ultra merges/inverts/gates flops).
+# Record guidance for Formality LEC and SAIF RTL-to-gate name mapping.
 set_svf out/${TOP}.svf
+saif_map -start
 
 set search_dirs [list .]
 foreach db [concat $LIB_DBS $MACRO_DBS] {
@@ -140,7 +148,20 @@ redirect reports/check_timing_pre.rpt {
   check_timing -include {no_clock unconstrained_endpoints loops generated_clocks}
 }
 
-set compile_cmd [list compile_ultra -no_autoungroup]
+if {$PREFLIGHT_ONLY eq "1"} {
+  puts "DC PREFLIGHT COMPLETE: $TOP (audit reports/check_design_pre.rpt, references_pre.rpt, check_timing_pre.rpt)"
+  set_svf -off
+  quit
+}
+
+if {$GATE_CLK eq "1" && $ICG_STYLE_ARGS ne ""} {
+  eval [concat [list set_clock_gating_style] $ICG_STYLE_ARGS]
+}
+
+set compile_cmd [list compile_ultra]
+if {$NO_AUTOUNGROUP eq "1"} {
+  lappend compile_cmd -no_autoungroup
+}
 if {$GATE_CLK eq "1"} {
   lappend compile_cmd -gate_clock
 }

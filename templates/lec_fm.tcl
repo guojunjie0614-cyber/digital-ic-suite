@@ -1,4 +1,4 @@
-# Synopsys Formality Logic Equivalence Checking (LEC) baseline template.
+# Synopsys Formality Logic Equivalence Checking (LEC) front-end template.
 # Verifies Golden RTL against synthesized gate-level netlist using DC's .svf guidance.
 #
 # Required env:
@@ -8,9 +8,9 @@
 #   FM_LIB_DB       Space-separated standard cell .db library path(s)
 #
 # Optional env:
-#   FM_SVF_FILE     SVF guidance file from DC (default: out/${FM_TOP}.svf)
-#   FM_MACRO_DBS    Additional macro/SRAM .db files
-#   FM_SCAN_CONSTS  Space-separated DFT ports forced to 0 in functional LEC (e.g., "scan_enable test_mode")
+#   FM_SVF_FILE        SVF guidance file from DC (default: out/${FM_TOP}.svf)
+#   FM_MACRO_DBS       Additional macro/SRAM .db files
+#   FM_CONST_ZERO_PINS Explicit project mode pins forced to 0 on both sides (default: empty)
 
 proc require_env {name} {
   if {![info exists ::env($name)] || [string trim $::env($name)] eq ""} {
@@ -27,13 +27,13 @@ proc env_or {name default} {
   return $default
 }
 
-set TOP       [require_env FM_TOP]
-set FILELIST  [require_env FM_FILELIST]
-set IMPL_V    [require_env FM_IMPL_VERILOG]
-set LIB_DBS   [require_env FM_LIB_DB]
-set SVF_FILE  [env_or FM_SVF_FILE "out/${TOP}.svf"]
-set MACRO_DBS [env_or FM_MACRO_DBS ""]
-set DFT_PINS  [env_or FM_SCAN_CONSTS "scan_enable test_mode dft_cg_en"]
+set TOP        [require_env FM_TOP]
+set FILELIST   [require_env FM_FILELIST]
+set IMPL_V     [require_env FM_IMPL_VERILOG]
+set LIB_DBS    [require_env FM_LIB_DB]
+set SVF_FILE   [env_or FM_SVF_FILE "out/${TOP}.svf"]
+set MACRO_DBS  [env_or FM_MACRO_DBS ""]
+set CONST_ZERO [env_or FM_CONST_ZERO_PINS ""]
 
 file mkdir reports
 
@@ -55,8 +55,8 @@ set_top r:/WORK/$TOP
 read_verilog -i $IMPL_V
 set_top i:/WORK/$TOP
 
-# Bind DFT / scan ports to functional inactive state on both sides if present
-foreach pin $DFT_PINS {
+# Constrain only explicitly requested project functional mode pins (never guess generic pin names)
+foreach pin $CONST_ZERO {
   if {[sizeof_collection [get_ports -quiet r:/WORK/$TOP/$pin]] > 0} {
     set_constant r:/WORK/$TOP/$pin 0
   }
@@ -70,7 +70,9 @@ redirect reports/lec_matched.rpt   { report_matched_points }
 redirect reports/lec_unmatched.rpt { report_unmatched_points }
 
 set lec_ok [verify]
-redirect reports/lec_status.rpt  { report_status }
+redirect -tee reports/lec_status.rpt { report_status }
+redirect reports/lec_unverified.rpt  { report_unverified_points }
+redirect reports/lec_aborted.rpt     { report_aborted_points }
 
 if {!$lec_ok} {
   redirect reports/lec_failing.rpt { report_failing_points }
