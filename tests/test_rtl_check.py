@@ -450,7 +450,7 @@ class RtlCheckIntegrationTests(unittest.TestCase):
                 "module tb_skid;\n"
                 "  logic clk;\n"
                 "  initial clk = 1'b0;\n"
-                "  always #5 clk = ~clk;\n"
+                "  initial forever #5 clk = ~clk;\n"
                 "  logic rst_ni, in_valid_i, in_ready_o, out_valid_o, out_ready_i;\n"
                 "  logic [15:0] in_data_i, out_data_o;\n"
                 "  prim_skid_buf #(.DATA_W(16)) dut (\n"
