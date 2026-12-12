@@ -25,6 +25,65 @@ def run_audit(*args: str) -> tuple[int, dict]:
 
 
 class AuditEdaReplayTests(unittest.TestCase):
+    def test_dc_timing_requires_evidence_and_counts_real_violations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "dc.log"
+            args = ("dc", "--reports-dir", tmp, "--log", str(log))
+            log.write_text("dc_shell> check_timing -include {no_clock}\n"
+                           "DC PREFLIGHT COMPLETE: top (audit check_timing_pre.rpt)\n")
+            self.assertEqual(run_audit(*args, "--preflight-only")[1]["status"], "not_run")
+            pre = root / "check_timing_pre.rpt"
+            pre.write_text("check_timing -include {unconstrained_endpoints}\n")
+            self.assertEqual(run_audit(*args, "--preflight-only")[0], 2)
+            pre.write_text("Warning: There are 3 endpoints which are not constrained.\n")
+            rc, result = run_audit(*args, "--preflight-only")
+            self.assertEqual(rc, 1)
+            self.assertEqual(result["metrics"]["check_timing"]["unconstrained"], 3)
+            self.assertEqual(run_audit(*args, "--preflight-only", "--allow-unconstrained")[0], 0)
+
+            (root / "check_timing_post.rpt").write_text("Information: Checking 'loops'.\n")
+            (root / "constraints.rpt").write_text("No violations found.\n")
+            latches = root / "latches.rpt"
+            latches.write_text("****\nReport : latches\nDesign: top\n----\nWarning: No objects matched '*'.\n")
+            qor = root / "qor.rpt"
+            for wns in ("-0.12", "0.12"):
+                qor.write_text(f"Design WNS: {wns}\n")
+                rc, result = run_audit(*args)
+                self.assertEqual(rc, 1)
+                self.assertEqual(result["metrics"]["wns"], -0.12)
+                self.assertEqual(result["metrics"]["latches"], 0)
+            qor.write_text("Number of Violating Paths: 2\nNo. of Violating Paths: 1\n"
+                           "Design WNS: 0.00 TNS: 0.00 No. of Violating Paths: 3\n")
+            rc, result = run_audit(*args)
+            self.assertEqual(rc, 1)
+            self.assertEqual(result["metrics"]["violating_paths"], 3)
+            qor.write_text("Critical Path Slack: 0.01\nNo. of Violating Paths: 1\n")
+            self.assertEqual(run_audit(*args)[0], 1)
+            qor.write_text("Critical Path Slack: 0.01\n")
+            self.assertEqual(run_audit(*args)[0], 0)
+            latches.write_text("Latch Name\n---\ntop/latch_q\n")
+            self.assertEqual(run_audit(*args)[1]["metrics"]["latches"], 1)
+            latches.unlink()
+            log.write_text("all_registers -level_sensitive\n")
+            self.assertEqual(run_audit(*args)[0], 2)
+            log.write_text("Number of level-sensitive: 2\n")
+            rc, result = run_audit(*args)
+            self.assertEqual(rc, 1)
+            self.assertEqual(result["metrics"]["latches"], 2)
+            self.assertEqual(run_audit(*args, "--allow-latches", "2")[0], 0)
+
+    def test_vcs_pass_does_not_mask_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "sim.log"
+            for line in ("FAIL: mismatch", "Error: X", "UVM_ERROR", "UVM_ERROR @ 30: mismatch",
+                         "UVM_ERROR : 1", "deadlock detected", "10 deadlock"):
+                with self.subTest(line=line):
+                    log.write_text(f"PASS: done\n{line}\n")
+                    self.assertEqual(run_audit("vcs", "--log", str(log))[0], 1)
+            log.write_text("0 deadlock\nUVM_ERROR : 0\nPASS: done\n")
+            self.assertEqual(run_audit("vcs", "--log", str(log))[0], 0)
+
     def test_dc_fails_on_pwr_191_checks_macros_and_enforces_stage_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -179,6 +238,14 @@ class AuditEdaReplayTests(unittest.TestCase):
             self.assertAlmostEqual(data_b["metrics"]["energy_uj"], 2.0, places=4)
             base_json = root / "base.json"
             base_json.write_text(json.dumps(data_b))
+            compare = ("saif", "--report", str(saif_base), "--power-report", str(pwr_base),
+                       "--case", "WK1", "--instance", "tb/dut", "--window", "full",
+                       "--cycles", "100000", "--period-ns", "10.0", "--compare-json", str(base_json))
+            saif_base.write_text("Unannotated Pins: 99 / 100 (99%)\n" + saif_base.read_text())
+            self.assertEqual(run_audit(*compare)[0], 0)
+            base_json.write_text(json.dumps(dict(data_b, status="fail")))
+            self.assertEqual(run_audit(*compare)[1]["status"], "incomparable")
+            base_json.write_text(json.dumps(data_b))
 
             # Unparseable or dynamic-only power report MUST return NOT_RUN (never PASS).
             pwr_dyn_only = root / "pwr_dyn.rpt"
@@ -233,6 +300,7 @@ class AuditEdaReplayTests(unittest.TestCase):
             ok_rpt = root / "lec_ok.rpt"
             ok_rpt.write_text(
                 "Black box module SRAM_1RW_256X32\n"
+                "Black-box design 'i:/WORK/SRAM_2RW'\n"
                 "  412 Passing compare points\n"
                 "    0 Failing compare points\n"
                 "    0 Aborted compare points\n"
@@ -245,6 +313,7 @@ class AuditEdaReplayTests(unittest.TestCase):
 
             rc_ok, data_ok = run_audit("lec", "--log", str(ok_rpt), "--allow-blackbox", "SRAM_*")
             self.assertEqual(rc_ok, 0, data_ok)
+            self.assertEqual(data_ok["metrics"]["blackboxes"], ["SRAM_1RW_256X32", "SRAM_2RW"])
 
             # Only 'Verification SUCCEEDED' with zero parsed counts MUST return NOT_RUN.
             bare_rpt = root / "lec_bare.rpt"

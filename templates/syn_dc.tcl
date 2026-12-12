@@ -65,7 +65,7 @@ set search_dirs [list .]
 foreach db [concat $LIB_DBS $MACRO_DBS] {
   lappend search_dirs [file dirname $db]
 }
-set_app_var search_path [lsort -unique $search_dirs]
+set_app_var search_path [lsort -unique [concat $search_path $search_dirs]]
 set_app_var target_library $LIB_DBS
 set_app_var synthetic_library dw_foundation.sldb
 set_app_var link_library [concat [list "*" dw_foundation.sldb] $LIB_DBS $MACRO_DBS]

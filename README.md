@@ -22,14 +22,14 @@ offline commercial DC/VCS-SAIF/LEC auditing**.
   fail-first spec golden checkers (Python/Cocotb or existing SV), ZipCPU formal with
   trigger-precondition `cover`, and verified cross-tool SV rules.
 - **Local Hardware Eyes (`rtl_check/scripts/pre_synth_check.py`)**:
-  - `--static-only` (<=1s raw source scan): blocks cross-tool SV traps (impure
-    continuous-assignment functions per IEEE 1800 §10.3, RTL inline `logic x = expr`,
-    `casex`/`full_case`).
-  - Default elaboration mode: Verilator/iverilog lint + Yosys elaboration with
-    **default hard-fail** on combinational loops (SCC), conflicting multi-drivers,
-    undriven outputs, unwaived latches, and missing sub-reports (`NOT_RUN`, never `0`),
-    plus a **per-instance hardware ledger** (`FF (Reset)`, `Latch`, `MemBits`, `Mul`,
-    `Shift`, `MuxBits`).
+  - `--static-only` (raw source scan): blocks cross-tool SV traps (impure continuous-assignment
+    functions per IEEE 1800 §10.3, RTL inline `logic x = expr`, `casex`/`full_case`).
+  - Default elaboration mode (accepts `-f rtl.f` or direct source file(s), no budget YAML required):
+    Verilator/iverilog lint + Yosys elaboration with **default hard-fail** on combinational loops
+    (SCC), Yosys check problems (conflicting drivers, internal undriven nets), undriven outputs,
+    unwaived latches, and missing sub-reports (`NOT_RUN`, never `0`), plus a **per-instance
+    hardware ledger** (`FF (Reset)`, `Latch`, `MemBits`, `Mul`, `Shift`, `MuxBits`), logical
+    memory `R/W` ports, black boxes, and widest multiplier/mux hotspots.
 - **Offline Commercial Front-End Auditor (`eda_runner/scripts/audit_eda.py`) & Remote Runner ([`references/commercial-eda.md`](references/commercial-eda.md))**:
   Deterministic offline checks (`dc`, `vcs`, `saif`, `lec`) enforcing verdict precedence
   `FAIL > NOT_RUN > INCOMPARABLE > PASS`: catches `PWR-191`/`PWR-132`, `TIM-134`,
@@ -44,12 +44,12 @@ offline commercial DC/VCS-SAIF/LEC auditing**.
 ### 1. Run Local Fast Static Guard & Structural Hardware Ledger
 
 ```bash
-# <=1s source-only static guard on every RTL edit
+# Fast source-only static guard on every RTL edit
 python3 -B rtl_check/scripts/pre_synth_check.py \
   --static-only --top tiny_alu_pipe -f examples/tiny_alu_pipe/rtl.f \
   --out-dir /tmp/tiny_alu_static
 
-# Full lint + Yosys elaboration + per-instance hardware ledger + QoR budget
+# Full lint + Yosys elaboration + hardware ledger (with or without --budget)
 python3 -B rtl_check/scripts/pre_synth_check.py \
   --top tiny_alu_pipe -f examples/tiny_alu_pipe/rtl.f \
   --budget examples/tiny_alu_pipe/qor_budget.yaml \
@@ -84,7 +84,7 @@ Server credentials and paths live strictly outside the repo under
 
 ```bash
 python3 -B eda_runner/scripts/eda_setup.py status
-python3 -B eda_runner/scripts/eda_setup.py init --target eda-main --ssh eda-host
+python3 -B eda_runner/scripts/eda_setup.py init --target eda-main --host eda-host
 # Or mark local-only:
 python3 -B eda_runner/scripts/eda_setup.py skip --reason "local-only"
 ```

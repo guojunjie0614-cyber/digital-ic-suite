@@ -127,7 +127,8 @@ set -uo pipefail
 job_dir=$(q "$dir")
 run_dir="\$job_dir/logs/$(q "$run_id")"
 mkdir -p "\$run_dir" || exit 18
-printf '%s' $(q "$encoded") | base64 -d >"\$run_dir/command.sh"
+printf 'set -eo pipefail\n' >"\$run_dir/command.sh"
+printf '%s' $(q "$encoded") | (base64 -d 2>/dev/null || base64 -D) >>"\$run_dir/command.sh"
 chmod 700 "\$run_dir/command.sh"
 set +e
 ( export EDA_JOB_DIR="\$job_dir"; cd "\$job_dir"; bash "\$run_dir/command.sh" </dev/null ) 2>&1 | tee "\$run_dir/run.log"

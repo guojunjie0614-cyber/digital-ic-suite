@@ -31,12 +31,11 @@ DC_PREFLIGHT_DONE_RE = re.compile(
     re.IGNORECASE,
 )
 DC_CHECK_TIMING_RAN_RE = re.compile(
-    r"Information:\s*Checking\s+'(?:no_clock|unconstrained_endpoints|loops|generated_clocks)'|"
-    r"check_timing|There are\s+\d+\s+(?:register/latch pins with no clock|endpoints? which are not constrained|combinational loops?)",
+    r"Information:\s*Checking\s+'(?:no_clock|unconstrained_endpoints|loops|generated_clocks)'",
     re.IGNORECASE,
 )
 DC_WNS_SLACK_RE = re.compile(r"Critical Path Slack\s*:\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
-DC_VIOL_PATHS_RE = re.compile(r"Number of Violating Paths\s*:\s*(\d+)", re.IGNORECASE)
+DC_VIOL_PATHS_RE = re.compile(r"(?:Number|No\.) of Violating Paths\s*:\s*(\d+)", re.IGNORECASE)
 DC_DESIGN_WNS_RE = re.compile(r"Design\s+WNS\s*:\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
 DC_TOTAL_AREA_RE = re.compile(r"Total cell area\s*:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 DC_MACRO_AREA_RE = re.compile(r"Macro/Black Box area\s*:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
@@ -44,15 +43,18 @@ DC_ICG_PCT_RE = re.compile(r"Percent of Gated registers\s*:\s*([0-9]+(?:\.[0-9]+
 DC_ICG_GATED_RE = re.compile(r"Number of Gated registers\s*:\s*(\d+)", re.IGNORECASE)
 DC_ICG_ELEM_RE = re.compile(r"Number of Clock gating elements\s*:\s*(\d+)", re.IGNORECASE)
 DC_CHECK_TIMING_COUNT_RE = re.compile(
-    r"There are\s+(\d+)\s+(register/latch pins with no clock|endpoints? which are not constrained|combinational loops?)",
+    r"There (?:are|is)\s+(\d+)\s+(register/latch pins? with no clock|endpoints? which (?:are|is) not constrained|"
+    r"unconstrained endpoints?|combinational loops?)",
     re.IGNORECASE,
 )
 DC_DRV_RAN_RE = re.compile(
     r"No violations found|report_constraint|\bmax_transition\b|\bmax_capacitance\b|\bmax_fanout\b|\(VIOLATED\)|\(MET\)",
     re.IGNORECASE,
 )
-DC_LATCH_RAN_RE = re.compile(
-    r"all_registers\s+-level_sensitive|Number of level-sensitive|latches\.rpt",
+DC_LATCH_COUNT_RE = re.compile(r"Number of level-sensitive(?: registers| latches)?\s*:\s*(\d+)", re.I)
+DC_LATCH_HEADER_RE = re.compile(
+    r"^(?:#|[-=*\s]+$|(?:Report|Design|Version|Date|Library)\s*:|(?:(?:Warning|Information):\s*)?No objects matched\b|"
+    r"all_registers\s+-level_sensitive|(?:Latch|Cell)(?: Name)?\s*$)",
     re.IGNORECASE,
 )
 DC_REF_ROW_RE = re.compile(
@@ -64,7 +66,7 @@ MACRO_SPEC_RE = re.compile(r"^(.+?)(>=|<=|=)(\d+)$")
 DEFAULT_VCS_PASS_PATTERN = r"(?m)^\s*(?:\[[^\]]+\]\s*)?(?:(?:TEST|SIM(?:ULATION)?|CASE\s+\S+)\s+)?PASS(?:ED)?(?:\b|[:!\s])"
 VCS_FATAL_PATTERNS = (
     ("fatal", re.compile(r"\$fatal\b|\bFatal\s*[-:]|\bUVM_FATAL\s*:\s*[1-9]\d*", re.IGNORECASE)),
-    ("error", re.compile(r"^\s*Error-\[|\bUVM_ERROR\s*:\s*[1-9]\d*", re.IGNORECASE | re.MULTILINE)),
+    ("error", re.compile(r"^[ \t]*Error-\[|\bError\s*:|\bUVM_ERROR\b(?![ \t]*:[ \t]*0+[ \t]*$)", re.I | re.M)),
     ("assert", re.compile(r"\bASSERT(?:ION)?\s+FAILED\b|Assertion\s+\S+\s+failed", re.IGNORECASE)),
     (
         "timeout",
@@ -72,11 +74,11 @@ VCS_FATAL_PATTERNS = (
             r"\b(?:SIM(?:ULATION)?\s+TIMEOUT|"
             r"TIMEOUT\s*(?:ERROR|EXCEEDED|REACHED|OCCURRED|AT\b|:)|"
             r"WATCHDOG\s*(?:TIMEOUT|EXPIRED|FIRED|TRIGGERED|ERROR|FAIL(?:ED)?)|"
-            r"DEADLOCK(?:\s+DETECTED|\s+AT\b|:|\b))",
+            r"(?<!\b0\s)DEADLOCK\b)",
             re.IGNORECASE,
         ),
     ),
-    ("sim_fail", re.compile(r"\bSIMULATION\s+FAILED\b|(?<!\b0\s)\bTEST\s+FAILED\b", re.IGNORECASE)),
+    ("sim_fail", re.compile(r"\bFAIL\s*:|\bSIMULATION\s+FAILED\b|(?<!\b0\s)\bTEST\s+FAILED\b", re.IGNORECASE)),
 )
 
 # --- SAIF / Power regexes ---
@@ -85,15 +87,15 @@ SAIF_PORT_RE = re.compile(
     re.IGNORECASE,
 )
 SAIF_PIN_RE = re.compile(
-    r"(?:Total\s+(?:Pins|Nets)|Annotated\s+(?:Pins|Nets)|Pins|Nets)\s*[:|]?\s*(\d+)\s*/\s*(\d+)\s*\(([0-9]+(?:\.[0-9]+)?)\s*%\)",
-    re.IGNORECASE,
+    r"^[ \t|]*(?:(?:Total|Annotated)\s+)?(?:Pins|Nets)\s*[:|]?\s*(\d+)\s*/\s*(\d+)\s*\(([0-9]+(?:\.[0-9]+)?)\s*%\)",
+    re.IGNORECASE | re.MULTILINE,
 )
 SAIF_ANNOT_PORT_RE = re.compile(
     r"Annotated\s+(\d+)\s+out\s+of\s+(\d+)\s+ports?\b.*?([0-9]+(?:\.[0-9]+)?)\s*%",
     re.IGNORECASE,
 )
 SAIF_ANNOT_PIN_RE = re.compile(
-    r"Annotated\s+(\d+)\s+out\s+of\s+(\d+)\s+(?:pins?|nets?|objects?)\b.*?([0-9]+(?:\.[0-9]+)?)\s*%",
+    r"\bAnnotated\s+(\d+)\s+out\s+of\s+(\d+)\s+(?:pins?|nets?|objects?)\b.*?([0-9]+(?:\.[0-9]+)?)\s*%",
     re.IGNORECASE,
 )
 SAIF_PCT_KV_RE = re.compile(
@@ -132,7 +134,7 @@ LEC_KV_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 LEC_BLACKBOX_RE = re.compile(
-    r"Black\s*box(?:ing)?\s+(?:module|design)\s+['\"]?([A-Za-z_][A-Za-z0-9_$]*)['\"]?",
+    r"Black[-\s]*box(?:ing)?\s+(?:module|design)\s+['\"]?(?:[^\s'\"]+/)?([A-Za-z_][A-Za-z0-9_$]*)",
     re.IGNORECASE,
 )
 
@@ -266,17 +268,18 @@ def audit_dc(args: argparse.Namespace) -> dict:
     ref_name = "references_pre.rpt" if args.preflight_only else "references.rpt"
     ct_rpt_text = read_rpt(ct_name)
     ct_text = ct_rpt_text if ct_rpt_text is not None else log_text
-    ct_ran = (ct_rpt_text is not None) or bool(DC_CHECK_TIMING_RAN_RE.search(log_text))
+    counts = DC_CHECK_TIMING_COUNT_RE.findall(ct_text)
+    ct_ran = bool(counts or DC_CHECK_TIMING_RAN_RE.search(ct_text))
 
     no_clock = 0
     unconstrained = 0
     loops = 0
-    for count_s, kind in DC_CHECK_TIMING_COUNT_RE.findall(ct_text):
+    for count_s, kind in counts:
         cnt = int(count_s)
         low = kind.lower()
         if "no clock" in low:
             no_clock = max(no_clock, cnt)
-        elif "unconstrained" in low:
+        elif "not constrained" in low or "unconstrained" in low:
             unconstrained = max(unconstrained, cnt)
         elif "loop" in low:
             loops = max(loops, cnt)
@@ -336,24 +339,33 @@ def audit_dc(args: argparse.Namespace) -> dict:
     qor_rpt_text = read_rpt("qor.rpt")
     qor_text = qor_rpt_text if qor_rpt_text is not None else log_text
     slacks = [float(x) for x in DC_WNS_SLACK_RE.findall(qor_text)]
-    viol_paths = [int(x) for x in DC_VIOL_PATHS_RE.findall(qor_text)]
+    design_wns = [abs(float(x)) for x in DC_DESIGN_WNS_RE.findall(qor_text)]
+    if design_wns and (not slacks or max(design_wns) > 0):
+        slacks.append(-max(design_wns))
     if slacks:
         worst_slack = min(slacks)
         metrics["wns"] = worst_slack
         if worst_slack < -args.max_wns_violation:
-            failures.append(f"setup timing violation: worst Critical Path Slack = {worst_slack:.4f}")
-    else:
-        design_wns = [float(x) for x in DC_DESIGN_WNS_RE.findall(qor_text)]
-        if design_wns:
-            worst_mag = max(design_wns)
-            metrics["wns"] = -worst_mag if worst_mag > 0 else 0.0
-            if worst_mag > args.max_wns_violation:
-                failures.append(f"setup timing violation: Design WNS = {worst_mag:.4f}")
+            failures.append(f"setup timing violation: worst slack = {worst_slack:.4f}")
 
-    if viol_paths:
-        total_viol = sum(viol_paths)
+    groups, design = [], []
+    in_design = False
+    for line in qor_text.splitlines():
+        if DC_DESIGN_WNS_RE.search(line):
+            in_design = True
+        elif re.search(r"\bPath Group\b|Critical Path Slack", line, re.I):
+            in_design = False
+        if m := DC_VIOL_PATHS_RE.search(line):
+            (design if in_design or re.search(r"\bDesign\b", line, re.I) else groups).append(int(m[1]))
+            in_design = False
+    if groups or design:
+        total_viol = max(sum(groups), max(design, default=0))
         metrics["violating_paths"] = total_viol
-        if total_viol > 0 and (metrics["wns"] is None or metrics["wns"] < -args.max_wns_violation):
+        if total_viol > 0 and (
+            args.max_wns_violation == 0
+            or metrics["wns"] is None
+            or metrics["wns"] < -args.max_wns_violation
+        ):
             failures.append(f"setup timing violation: {total_viol} violating path(s)")
 
     if metrics["wns"] is None and metrics["violating_paths"] is None:
@@ -399,14 +411,16 @@ def audit_dc(args: argparse.Namespace) -> dict:
     latches_path = (rpt_dir / "latches.rpt") if rpt_dir else None
     if latches_path and latches_path.is_file():
         # Empty latches.rpt generated by syn_dc.tcl explicitly means 0 synthesized latches.
-        latch_lines = [ln.strip() for ln in latches_path.read_text(errors="replace").splitlines() if ln.strip()]
-        metrics["latches"] = len(latch_lines)
-        if len(latch_lines) > args.allow_latches:
-            failures.append(f"synthesized latches ({len(latch_lines)}) exceed --allow-latches={args.allow_latches}")
-    elif DC_LATCH_RAN_RE.search(log_text):
-        metrics["latches"] = 0
+        latch_text = latches_path.read_text(errors="replace")
+        latch_lines = [ln.strip() for ln in latch_text.splitlines() if ln.strip()]
+        names = [ln for ln in latch_lines if not DC_LATCH_HEADER_RE.match(ln) and not DC_LATCH_COUNT_RE.search(ln)]
+        metrics["latches"] = max([len(names), *map(int, DC_LATCH_COUNT_RE.findall(latch_text))])
+    elif latch_counts := DC_LATCH_COUNT_RE.findall(log_text):
+        metrics["latches"] = max(map(int, latch_counts))
     else:
         not_run.append("missing synthesized latch check evidence (latches.rpt)")
+    if metrics["latches"] is not None and metrics["latches"] > args.allow_latches:
+        failures.append(f"synthesized latches ({metrics['latches']}) exceed --allow-latches={args.allow_latches}")
 
     return {
         "tool": "dc",
@@ -600,6 +614,8 @@ def audit_saif(args: argparse.Namespace) -> dict:
             not_run.append(f"baseline SAIF audit JSON missing: {cmp_path}")
         else:
             base = json.loads(cmp_path.read_text())
+            if base.get("status") != "pass":
+                incomparable.append(f"baseline SAIF audit did not pass (status={base.get('status')!r})")
             base_m = base.get("metrics") or {}
             base_t = base_m.get("tuple") or {}
             cur_t = metrics["tuple"]

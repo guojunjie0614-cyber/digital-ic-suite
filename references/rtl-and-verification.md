@@ -1,7 +1,20 @@
 # Front-End Microarchitecture, RTL, Verification, Formal & Basic CDC
 
-Read the relevant section on demand before non-trivial front-end design, refactoring,
-or verification. Keep changes minimal, direct, and backed by machine-checked evidence.
+Read the relevant section on demand before non-trivial front-end design, RTL audits,
+refactoring, or verification. Keep changes minimal, direct, and backed by machine-checked evidence.
+
+---
+
+## 0. Six Hardware First-Principles Checks (Write & Audit RTL)
+
+Apply these both when designing new RTL and when auditing existing code for inefficiency:
+
+- **Reset**: Ask which states must be observable right after reset; `valid`-qualified datapath flops usually stay reset-free so synthesis can infer clock gating.
+- **Storage**: Count how many independent addresses are read/written per cycle before picking array shape or macros; whole-array sync/async clear loops can explode write ports or dissolve memories into flip-flops.
+- **Operators**: Derive true value ranges and minimum bit-widths first before instantiating general multipliers, dividers, or wide barrel shifters.
+- **Mux & Sharing**: Dynamic indexing into wide register arrays builds large mux trees; time-sharing an operator also pays input-mux and arbitration overhead.
+- **Timing & Control**: After pipelining the datapath, inspect backward combinational chains and fanout on `ready`, `enable`, and `reset`.
+- **Power & Dataflow**: Compare designs by bits moved, memory accesses, and wasted operations per useful result — never by raw FF count alone.
 
 ---
 
@@ -124,9 +137,9 @@ sim/synth view difference explicitly isolated (assertions, behavioral vs. foundr
   on the broken commit first. For new modules or PPA checkers, feed one deliberate bad
   response (duplicate beat, missing beat, wrong rounding tie) to confirm the checker
   flags the first mismatch before connecting the real RTL.
-- **Mandatory stress scenarios**: back-to-back `II = 1`, sudden downstream stall & drain
-  recovery, 1RW read/write contention, consecutive back-to-back requests *without*
-  intervening reset, and arithmetic extrema / negative half-LSB ties.
+- **Mandatory stress scenarios**: back-to-back traffic at the design's promised minimum II,
+  sudden downstream stall & drain recovery, 1RW read/write contention, consecutive
+  back-to-back requests *without* intervening reset, and arithmetic extrema / negative half-LSB ties.
 - Keep temporary simulator build outputs under `${TMPDIR:-/tmp}` so repos stay clean.
 
 ### 4.2 Targeted Formal Verification (ZipCPU Discipline)
@@ -161,24 +174,28 @@ arbiters, skid buffers, handshake/stall FSMs):
 
 ## 6. Local Hardware Eyes (`pre_synth_check.py` & Budgets)
 
-- **Fast edit check (<=1s, raw source scan without macro/ifdef expansion)**:
+- **Fast edit check (raw source scan without macro/ifdef expansion; writes `static_summary.json` without overwriting full baselines)**:
   ```bash
   python3 -B "<suite>/rtl_check/scripts/pre_synth_check.py" \
     --static-only --top <top> -f rtl.f --out-dir "${TMPDIR:-/tmp}/rtl_check/<top>"
   ```
-- **Full structural elaboration + per-instance hardware ledger**:
+- **Full structural elaboration + hardware ledger (accepts `-f rtl.f` or direct source file(s), no budget YAML required)**:
   ```bash
   python3 -B "<suite>/rtl_check/scripts/pre_synth_check.py" \
     --top <top> -f rtl.f --out-dir "${TMPDIR:-/tmp}/rtl_check/<top>" \
     [--budget examples/tiny_alu_pipe/qor_budget.yaml] [--allow-latch "*prim_icg*"]
+  # Or audit standalone file(s) directly:
+  python3 -B "<suite>/rtl_check/scripts/pre_synth_check.py" \
+    --top <top> src/foo.sv --out-dir "${TMPDIR:-/tmp}/rtl_check/<top>"
   ```
   - Automatically **fails** (even without `--budget`) on combinational loops (`comb_loops > 0`),
-    conflicting multi-drivers (`multi_driver_nets > 0`), undriven top outputs (`x`/`z` or
-    net with no driver), unwaived latches, or missing/unparseable Yosys reports (reported
-    as `NOT_RUN`, never `0`).
+    Yosys `check` problems (conflicting drivers, constant conflicts, internal undriven nets),
+    undriven top outputs, unwaived latches, or missing reports (`NOT_RUN`, never `0`).
   - Prints a **per-instance hardware ledger** (`FF (Reset)`, `Latch`, `MemBits`, `Mul`,
-    `Shift`, `MuxBits`) to catch unintended FF explosion, accidental datapath resets,
-    or arrays dissolving into flip-flops before touching DC.
-  - Note: Yosys `storage` budget rules validate *logical* `$mem` inference only; actual
-    Foundry SRAM macro binding is verified by `audit_eda.py dc --expect-macro`.
+    `Shift`, `MuxBits`) plus **logical memory geometry/ports (`R/W`)**, **black boxes**,
+    **widest multiplier/mux hotspots**, **non-clk/rst fanout**, and prioritized high-risk
+    warnings (e.g., `Replacing memory ... with list of registers`, `WIDTHTRUNC`).
+  - Failed runs never overwrite `last_good_summary.json`, so auto-baseline trends stay valid.
+  - Note: Yosys `storage` rules validate *logical* `$mem` inference only; actual Foundry
+    SRAM macro binding is verified by `audit_eda.py dc --expect-macro`.
   - Format reference: [`examples/tiny_alu_pipe/qor_budget.yaml`](../examples/tiny_alu_pipe/qor_budget.yaml).

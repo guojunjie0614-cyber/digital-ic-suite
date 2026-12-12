@@ -517,6 +517,8 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_remove(args: argparse.Namespace) -> int:
+    if not TARGET_NAME.fullmatch(args.target):
+        raise ConfigError(f"invalid --target {args.target!r}; use letters, digits, '.', '_' or '-'")
     main_path = main_config_path(args)
     dropin = dropin_dir(main_path) / f"{args.target}.yaml"
     if not dropin.is_file():

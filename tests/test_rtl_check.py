@@ -21,6 +21,7 @@ sys.path.insert(0, str(RTL_CHECK_DIR))
 sys.dont_write_bytecode = True
 
 import flist_parser  # noqa: E402
+import netlist_qor  # noqa: E402
 import pre_synth_check  # noqa: E402
 import qor_budget  # noqa: E402
 import sv_static_guards  # noqa: E402
@@ -28,6 +29,80 @@ import sv_static_guards  # noqa: E402
 
 @unittest.skipUnless(shutil.which("verilator") and shutil.which("yosys"), "Verilator and Yosys required")
 class RtlCheckIntegrationTests(unittest.TestCase):
+    def test_included_rtl_is_scanned_but_not_compiled_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc = root / "inc dir"
+            inc.mkdir()
+            (inc / "body.sv").write_text("module helper; endmodule\n")
+            (inc / "defs.svh").write_text("// header\n")
+            (root / "top.sv").write_text(
+                "`include \"body.sv\"\n`include \"defs.svh\"\n"
+                "module top(input logic a, clk, output logic y);\n"
+                "`ifdef SYNTHESIS\n`ifdef FF\nalways @(posedge clk) y <= a;\n`endif\n"
+                "`else\nassign y = a;\n`endif\nendmodule\n"
+            )
+            flist = root / "rtl.f"
+            flist.write_text('-I"inc dir" -DFF top.sv\n')
+            for mode in (["off", "on"] if shutil.which("sv2v") else ["off"]):
+                out = root / mode
+                result = subprocess.run(
+                    [sys.executable, str(CHECK_CLI), "--top", "top", "-f", str(flist),
+                     "--sv2v", mode, "--out-dir", str(out)], text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                data = json.loads((out / "qor_summary.json").read_text())
+                self.assertEqual(data["qor"]["ff_bits"], 1)
+                self.assertEqual(data["tools"]["static_guards"]["files_checked"], 3)
+                self.assertEqual(len(data["build"]["source_files"]), 3)
+                self.assertNotIn("body.sv", (out / "pre_synth.ys").read_text())
+
+    def test_direct_sources_guard_flags_and_baseline_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "m.sv"
+            full = root / "qor_summary.json"
+            good = root / "last_good_summary.json"
+            cmd = [sys.executable, str(CHECK_CLI), "--top", "m", str(src), "--skip-lint",
+                   "--style", "off", "--out-dir", tmp]
+            src.write_text("module m(input a, output y); assign y=a; endmodule\n")
+            subprocess.run(cmd, check=True, capture_output=True)
+            passed = full.read_bytes()
+            self.assertEqual(good.read_bytes(), passed)
+            good.unlink()  # Legacy output directory with a passing full summary.
+            src.write_text("module m(input a, output y); logic b = 0; assign y=a; endmodule\n")
+            self.assertEqual(subprocess.run(cmd + ["--static-only"], capture_output=True).returncode, 1)
+            self.assertEqual(full.read_bytes(), passed)
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 1)
+            failed = json.loads(full.read_text())
+            self.assertEqual(failed["tools"]["static_guards"]["status"], "fail")
+            self.assertIsNotNone(failed["baseline"])
+            self.assertEqual(good.read_bytes(), passed)
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 1)
+            self.assertEqual(good.read_bytes(), passed)
+            subprocess.run(cmd + ["--skip-static-guards"], check=True, capture_output=True)
+            self.assertEqual(good.read_bytes(), full.read_bytes())
+
+    def test_yosys_check_blocks_internal_errors_without_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "m.sv"
+            for body, diagnostic in [
+                ("assign y=a; assign y=1'b0;", "conflicting with a constant"),
+                ("wire w; assign y=a & w;", "has no driver"),
+                ("wire clk; always @(posedge clk) y <= a;", "has no driver"),
+            ]:
+                with self.subTest(body=body):
+                    src.write_text(f"module m(input a, output logic y); {body} endmodule\n")
+                    result = subprocess.run(
+                        [sys.executable, str(CHECK_CLI), "--top", "m", str(src), "--skip-lint",
+                         "--style", "off", "--out-dir", tmp], text=True, capture_output=True,
+                    )
+                    self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                    qor = json.loads((Path(tmp) / "qor_summary.json").read_text())["qor"]
+                    self.assertEqual(qor["check_problems"], 1)
+                    self.assertIn(diagnostic, qor["check_issues"][0])
+                    self.assertIn(diagnostic, result.stdout)
+
     def test_lazy_libdir_skips_unused_broken_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -124,9 +199,8 @@ class RtlCheckIntegrationTests(unittest.TestCase):
                 text=True, capture_output=True,
             )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
-            self.assertIn("Prev", r2.stdout)
-            self.assertIn("Delta", r2.stdout)
             s2 = json.loads((out / "qor_summary.json").read_text())
+            self.assertIsNone(s2["baseline"])
             self.assertEqual(s2["qor"]["latch_bits"], 0)
             self.assertLess(s2["qor"]["word_depth"], s1["qor"]["word_depth"])
             self.assertLess(s2["qor"]["gate_depth"], s1["qor"]["gate_depth"])
@@ -160,6 +234,8 @@ class RtlCheckIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(r2.returncode, 0, r2.stdout)
             self.assertIn("config changed vs baseline", r2.stdout)
+            self.assertIn("Prev", r2.stdout)
+            self.assertIn("Delta", r2.stdout)
             summary = json.loads((out / "qor_summary.json").read_text())
             mul_row = next(m for m in summary["baseline"]["metrics"] if m["metric"] == "multiply")
             self.assertEqual((mul_row["baseline"], mul_row["current"], mul_row["delta"]), (4, 2, -2))
@@ -293,6 +369,9 @@ class RtlCheckIntegrationTests(unittest.TestCase):
                 self.assertEqual(r.returncode, 0, f"{mod} failed:\n{r.stdout}\n{r.stderr}")
                 summary = json.loads((root / f"out_{mod}" / "qor_summary.json").read_text())
                 self.assertEqual(summary["qor"]["latch_bits"], 0)
+                if mod == "prim_sram_1rw_wrap":
+                    self.assertIn("prim_sram_1rw_wrap/mem: 256 x 32 (1R/1W)", r.stdout)
+                    self.assertNotIn("CRITICAL (Pruned-FF Guard)", r.stdout)
             r_icg = subprocess.run(
                 ["verilator", "--lint-only", "-Wall", "-Wno-LATCH", "--top-module", "prim_icg", str(PRIM_CELLS_SV)],
                 text=True, capture_output=True,
@@ -314,7 +393,7 @@ class RtlCheckIntegrationTests(unittest.TestCase):
             flist.write_text(f'"{PRIM_CELLS_SV}"\n"{src}"\n')
             r = subprocess.run(
                 [sys.executable, str(CHECK_CLI), "--top", "tiny_alu_pipe", "-f", str(flist),
-                 "--out-dir", str(root / "out_tiny"), "--style", "off"],
+                 "--budget", str(src.parent / "qor_budget.yaml"), "--out-dir", str(root / "out_tiny"), "--style", "off"],
                 text=True, capture_output=True,
             )
             self.assertEqual(r.returncode, 0, f"tiny_alu_pipe:\n{r.stdout}{r.stderr}")
@@ -459,7 +538,8 @@ class RtlCheckIntegrationTests(unittest.TestCase):
                 "    .out_valid_o(out_valid_o), .out_ready_i(out_ready_i), .out_data_o(out_data_o)\n"
                 "  );\n"
                 "  logic [15:0] exp_q[$];\n"
-                "  int sent = 0, recv = 0, stall_bubbles = 0;\n"
+                "  int sent = 0, recv = 0;\n"
+                "  logic stalled = 0;\n"
                 "  initial begin\n"
                 "    rst_ni = 1'b0; in_valid_i = 1'b0; in_data_i = '0; out_ready_i = 1'b0;\n"
                 "    repeat (2) @(posedge clk);\n"
@@ -485,10 +565,11 @@ class RtlCheckIntegrationTests(unittest.TestCase):
                 "    // Phase 2: Continuous II=1 + randomized backpressure for 64 beats.\n"
                 "    for (int cyc = 0; cyc < 140 && recv < 66; cyc++) begin\n"
                 "      @(negedge clk);\n"
-                "      in_valid_i  = (sent < 66) && ((cyc < 20) || (((cyc * 7 + 3) % 5) != 0));\n"
+                "      in_valid_i  = stalled || ((sent < 66) && ((cyc < 20) || (((cyc * 7 + 3) % 5) != 0)));\n"
                 "      out_ready_i = (cyc < 20) || (((cyc * 11 + 1) % 4) != 0);\n"
                 "      in_data_i   = 16'(1000 + sent);\n"
                 "      @(posedge clk);\n"
+                "      stalled = in_valid_i && !in_ready_o;\n"
                 "      if (in_valid_i && in_ready_o) begin exp_q.push_back(in_data_i); sent++; end\n"
                 "      if (out_valid_o && out_ready_i) begin\n"
                 "        logic [15:0] exp_v;\n"
@@ -505,16 +586,50 @@ class RtlCheckIntegrationTests(unittest.TestCase):
                 "  end\n"
                 "endmodule\n"
             )
-            mdir = root / "vlt"
-            build = subprocess.run(
-                ["verilator", "--binary", "--timing", "-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSED",
-                 "-Mdir", str(mdir), "--top-module", "tb_skid", str(PRIM_CELLS_SV), str(tb)],
-                text=True, capture_output=True,
-            )
-            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
-            sim = subprocess.run([str(mdir / "Vtb_skid")], text=True, capture_output=True)
-            self.assertEqual(sim.returncode, 0, sim.stdout + sim.stderr)
-            self.assertIn("PASS: prim_skid_buf verified", sim.stdout)
+            self.run_sim(tb, "PASS: prim_skid_buf verified")
+
+    def run_sim(self, tb: Path, expected: str, *sources: Path) -> None:
+        mdir = tb.parent / "vlt"
+        build = subprocess.run(
+            ["verilator", "--binary", "--timing", "-Wall", "-Wno-DECLFILENAME", "-Wno-UNUSED",
+             "-Mdir", str(mdir), "--top-module", tb.stem, str(PRIM_CELLS_SV), *map(str, sources), str(tb)],
+            text=True, capture_output=True,
+        )
+        self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+        sim = subprocess.run([str(mdir / f"V{tb.stem}")], text=True, capture_output=True)
+        self.assertEqual(sim.returncode, 0, sim.stdout + sim.stderr)
+        self.assertIn(expected, sim.stdout)
+
+    def test_tiny_alu_pipe_aligns_addends_across_stall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tb = Path(tmp) / "tb_alu.sv"
+            tb.write_text("""module tb_alu;
+  logic clk_i, rst_ni, in_valid_i, in_ready_o, out_valid_o, out_ready_i;
+  logic [7:0] a_i, b_i;
+  logic [15:0] c_i;
+  logic [16:0] y_o;
+  tiny_alu_pipe dut (.*);
+  initial clk_i = 0;
+  initial forever #5 clk_i = ~clk_i;
+  initial begin
+    rst_ni = 0; in_valid_i = 0; out_ready_i = 0;
+    @(negedge clk_i);
+    rst_ni = 1; in_valid_i = 1; a_i = 2; b_i = 3; c_i = 7;
+    @(posedge clk_i); if (!in_ready_o || out_valid_o) $fatal(1, "first input");
+    @(negedge clk_i); a_i = 255; b_i = 255; c_i = 1024;
+    @(posedge clk_i); if (!in_ready_o || out_valid_o) $fatal(1, "second input");
+    @(negedge clk_i); in_valid_i = 0; c_i = 0;
+    @(posedge clk_i); if (!out_valid_o || y_o !== 17'd13 || in_ready_o) $fatal(1, "stall");
+    @(negedge clk_i); out_ready_i = 1;
+    @(posedge clk_i); if (!out_valid_o || y_o !== 17'd13) $fatal(1, "first result");
+    @(posedge clk_i); if (!out_valid_o || y_o !== 17'd66049) $fatal(1, "second result");
+    @(posedge clk_i); if (out_valid_o) $fatal(1, "extra result");
+    $display("PASS: aligned addends");
+    $finish;
+  end
+endmodule
+""")
+            self.run_sim(tb, "PASS: aligned addends", ROOT / "examples/tiny_alu_pipe/tiny_alu_pipe.sv")
 
     def test_pre_synth_check_blocks_impure_continuous_assign_function(self) -> None:
         """Verilator accepts impure functions in wire/assign, but VCS/Xcelium deadlock."""
@@ -586,6 +701,133 @@ class RtlCheckIntegrationTests(unittest.TestCase):
 
 
 class UnitSafetyTests(unittest.TestCase):
+    def test_filelist_literals_options_and_explicit_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"RTL": tmp}):
+            root = Path(tmp).resolve()
+            (root / "top file.sv").write_text("module top;\n child u();\nendmodule\n")
+            (root / "explicit.sv").write_text("module child; endmodule\n")
+            (root / "child.sv").write_text("invalid library duplicate\n")
+            flist = root / "rtl.f"
+            flist.write_text(
+                '-y $RTL "${RTL}/top file.sv" $RTL/explicit.sv // absent.v\n'
+                "+define+MASK=8'hff -timescale=1ns/1ps +vcs+lic+wait +notimingcheck # absent.sv\n"
+                "-ntb_opts uvm -debug_access+all\n"
+            )
+            inputs = flist_parser.parse_filelist(flist)
+            self.assertEqual(inputs.defines, ["MASK=8'hff"])
+            self.assertEqual(inputs.ignored_options, [
+                "-timescale=1ns/1ps", "+vcs+lic+wait", "+notimingcheck", "-ntb_opts", "-debug_access+all",
+            ])
+            self.assertEqual(flist_parser.resolve_library_files(inputs.files, inputs.library_dirs, inputs.libexts),
+                             [root / "top file.sv", root / "explicit.sv"])
+            for option in ("-f", "-F", "-v", "-y", "-I", "-D"):
+                flist.write_text("explicit.sv " + option)
+                with self.assertRaisesRegex(SystemExit, "Missing argument"):
+                    flist_parser.parse_filelist(flist)
+
+    def test_synthesis_view_headers_functions_tasks_and_pragmas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            header = Path(tmp) / "m.svh"
+            header.write_text("""module m(input a, output [7:0] y);
+`ifdef SYNTHESIS
+  pkg::type_t hidden = a;
+`elsif FORMAL
+  logic excluded1 = 1;
+`else
+  logic excluded2 = 1;
+`endif
+`ifdef FORMAL
+  logic excluded3 = 1;
+`elsif SIMULATION
+  logic excluded4 = 1;
+`else
+  function automatic logic [$clog2(256)-1:0] f(input logic arg);
+    f = arg + hidden;
+  endfunction
+  assign y = f(a);
+`endif
+// synthesis translate_off
+  logic excluded5 = 1;
+// synthesis translate_on
+// synopsys translate_off
+  logic excluded6 = 1;
+// synopsys translate_on
+// never use synopsys full_case here
+task automatic t; casex (a) default: ; endcase endtask
+endmodule
+""")
+            other = Path(tmp) / "m.vh"
+            other.write_text("/* synthesis parallel_case */\nlogic q = 0;\n")
+            data = sv_static_guards.run_static_guards([header, other])
+            self.assertEqual(data["files_checked"], 2)
+            self.assertEqual([(item["rule"], item["line"]) for item in data["findings"]], [
+                ("rtl_inline_init", 3), ("impure_cont_func", 17), ("unsafe_case", 26), ("unsafe_case", 1),
+                ("rtl_inline_init", 2),
+            ])
+            self.assertIn("hidden", data["findings"][1]["message"])
+
+    def test_no_sources_or_no_scannable_rtl_cannot_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = [sys.executable, str(CHECK_CLI), "--top", "m", "--static-only", "--out-dir", tmp]
+            self.assertEqual(subprocess.run(cmd, capture_output=True).returncode, 2)
+            source = Path(tmp) / "empty.txt"
+            source.touch()
+            result = subprocess.run(cmd + [str(source), "--json"], capture_output=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(json.loads(result.stdout)["tools"]["static_guards"]["status"], "not_run")
+
+    def test_reset_fanout_mux_widths_blackboxes_and_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "net.json"
+            pins = "ARST SRST R RST RST_N RSTN SET CLR ALOAD".split()
+            cells = {
+                "ram": {"type": "SRAM_X"},
+                "mux": {"type": "$mux", "parameters": {"WIDTH": 8}},
+                "pmux": {"type": "$pmux", "parameters": {"WIDTH": 32, "S_WIDTH": 3}},
+                "mul": {"type": "$mul", "parameters": {"A_WIDTH": 24, "B_WIDTH": 16, "Y_WIDTH": 40}},
+            }
+            path.write_text(json.dumps({"modules": {
+                "top": {"cells": {"u": {"type": "child", "connections": {**dict.fromkeys(pins, [2]), "D": [3]}}}},
+                "child": {"cells": cells},
+            }}))
+            self.assertEqual(netlist_qor.analyze_mapped_netlist(path, "top")["fanout_top"],
+                             [{"net": "net_3", "fanout": 1}])
+            qor = netlist_qor.summarize_netlist(path, "top")
+            self.assertEqual([b["path"] for b in qor["blackbox_inventory"]], ["top/u/ram"])
+            self.assertEqual(qor["instance_ledger"][0]["blackboxes"], 1)
+            self.assertEqual([(op["a_width"], op["b_width"], op["y_width"])
+                              for op in qor["operator_inventory"] if op["operation"] == "mux"],
+                             [(8, 8, 8), (32, 32, 32)])
+            summary = {"top": "top", "gate": {"status": "pass", "failures": []}, "qor": qor,
+                       "tools": {"lint": {"status": "pass"}, "yosys": {"status": "pass"}}, "warnings": []}
+            with mock.patch("builtins.print") as output:
+                pre_synth_check.print_human_report(summary, path.parent)
+            for snippet in ("top/u/ram (SRAM_X)", "Widest multiply: top/u", "Widest mux: top/u"):
+                self.assertIn(snippet, str(output.call_args_list))
+
+    def test_warning_priority_and_explicit_synthesis_define(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inputs = flist_parser.Filelist([], [], ["SYNTHESIS=1"], [], [], [])
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, "")) as run:
+                pre_synth_check._run_sv2v("sv2v", inputs, [], root, root)
+            self.assertEqual(run.call_args.args[0], ["sv2v", "-DSYNTHESIS=1"])
+            (root / "yosys.log").write_text("Warning: Replacing memory mem with list of registers\n")
+            (root / "verilator.log").write_text("%Warning-DECLFILENAME\n" * 90 +
+                                               "%Warning-WIDTHTRUNC\n%Warning-UNDRIVEN\n%Warning-LATCH\n%Error-BLKSEQ\n")
+            warnings = pre_synth_check.collect_warnings(root, {"tool": "verilator"}, {"status": "pass"})
+            self.assertIn("Replacing memory", warnings[4])
+            self.assertIn("DECLFILENAME", warnings[5])
+
+    @unittest.skipUnless(shutil.which("tclsh"), "Tcl required")
+    def test_dc_keeps_system_search_path(self) -> None:
+        lines = (ROOT / "templates/syn_dc.tcl").read_text().splitlines()
+        command = next(line for line in lines if line.startswith("set_app_var search_path "))
+        script = ("proc set_app_var {var value} {puts $value}\n"
+                  "set search_path {/dw /db}\nset search_dirs {/db /macros}\n" + command)
+        result = subprocess.run(["tclsh"], input=script, text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.split(), ["/db", "/dw", "/macros"])
+
     def test_static_only_mode_and_missing_yosys_reports_not_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -601,7 +843,7 @@ class UnitSafetyTests(unittest.TestCase):
                 text=True, capture_output=True,
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
-            s_ok = json.loads((root / "out_ok" / "qor_summary.json").read_text())
+            s_ok = json.loads((root / "out_ok" / "static_summary.json").read_text())
             self.assertEqual(s_ok["mode"], "static-only")
             self.assertIsNone(s_ok["qor"])
             self.assertEqual(s_ok["tools"]["yosys"]["status"], "not_run")

@@ -16,7 +16,10 @@ OPERATORS = {
     "mux": {"$mux", "$pmux"},
 }
 
-CLOCK_PIN_NAMES = {"CLK", "C", "CK", "CLK_I", "RD_CLK", "WR_CLK"}
+CLOCK_PIN_NAMES = {
+    "CLK", "C", "CK", "CLK_I", "RD_CLK", "WR_CLK",
+    "ARST", "SRST", "R", "RST", "RST_N", "RSTN", "SET", "CLR", "ALOAD",
+}
 
 
 def _strip_slash(value: str) -> str:
@@ -135,6 +138,7 @@ def summarize_netlist(path: Path, top: str) -> dict:
         "cells_by_type": Counter(),
         "operator_inventory": [],
         "memory_inventory": [],
+        "blackbox_inventory": [],
         "latch_inventory": [],
         "instance_ledger": [],
     }
@@ -162,6 +166,7 @@ def summarize_netlist(path: Path, top: str) -> dict:
             "reset_ff_bits": 0,
             "latch_bits": 0,
             "memory_objects": 0,
+            "blackboxes": 0,
             "memory_bits": 0,
             "mux_data_bits": 0,
             "operators": {name: 0 for name in OPERATORS},
@@ -176,6 +181,13 @@ def summarize_netlist(path: Path, top: str) -> dict:
 
             totals["cell_count"] += 1
             totals["cells_by_type"][cell_type] += 1
+            if not cell_type.startswith("$"):
+                inst_row["blackboxes"] += 1
+                totals["blackbox_inventory"].append(
+                    entry({"name": _strip_slash(cell_name), "cell_type": _strip_slash(cell_type)},
+                          module_name, instance)
+                )
+                continue
             params = cell.get("parameters", {})
             width = _integer(params, "WIDTH", _integer(params, "Y_WIDTH", 1))
             lowered = cell_type.lower()
@@ -207,8 +219,8 @@ def summarize_netlist(path: Path, top: str) -> dict:
                     "name": _strip_slash(cell_name),
                     "cell_type": cell_type,
                     "operation": op,
-                    "a_width": _integer(params, "A_WIDTH"),
-                    "b_width": _integer(params, "B_WIDTH"),
+                    "a_width": width if op == "mux" else _integer(params, "A_WIDTH"),
+                    "b_width": width if op == "mux" else _integer(params, "B_WIDTH"),
                     "y_width": _integer(params, "Y_WIDTH", width),
                 }
                 totals["operator_inventory"].append(entry(detail, module_name, instance))
@@ -248,6 +260,7 @@ def summarize_netlist(path: Path, top: str) -> dict:
             inst_row["ff_bits"]
             or inst_row["latch_bits"]
             or inst_row["memory_objects"]
+            or inst_row["blackboxes"]
             or inst_row["mux_data_bits"]
             or any(inst_row["operators"].values())
         ):
@@ -259,6 +272,7 @@ def summarize_netlist(path: Path, top: str) -> dict:
     totals["cells_by_type"] = dict(sorted(totals["cells_by_type"].items()))
     totals["operator_inventory"].sort(key=lambda item: item["path"])
     totals["memory_inventory"].sort(key=lambda item: item["path"])
+    totals["blackbox_inventory"].sort(key=lambda item: item["path"])
     totals["latch_inventory"].sort(key=lambda item: item["path"])
     totals["instance_ledger"].sort(
         key=lambda item: (-item["ff_bits"], -item["memory_bits"], -item["mux_data_bits"], item["instance"])
@@ -267,7 +281,7 @@ def summarize_netlist(path: Path, top: str) -> dict:
 
 
 def analyze_mapped_netlist(path: Path, top: str) -> dict:
-    """Extract stuck/undriven top output bits and non-clock signal fanout from techmapped JSON."""
+    """Extract stuck/undriven top output bits and non-clock/reset fanout from techmapped JSON."""
     data = json.loads(path.read_text())
     modules = data.get("modules")
     if not isinstance(modules, dict):

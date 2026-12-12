@@ -184,8 +184,8 @@ module prim_sram_1rw_wrap #(
 
 `ifndef SYNTHESIS
   always @(posedge clk_i) begin
-    if (req_i) begin
-      assert (int'(addr_i) < DEPTH)
+    if (req_i === 1'b1) begin
+      assert (!$isunknown(addr_i) && (int'(addr_i) < DEPTH))
         else $fatal(1, "prim_sram_1rw_wrap addr_i=%0d out of range DEPTH=%0d", addr_i, DEPTH);
     end
   end

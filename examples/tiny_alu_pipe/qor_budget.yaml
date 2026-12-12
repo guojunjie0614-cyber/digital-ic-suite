@@ -11,6 +11,7 @@ resources:
     expected: 1
 
 limits:
+  reset_ff_bits_max: 2
   latch_bits_max: 0
   comb_loops_max: 0
   stuck_output_bits_max: 0

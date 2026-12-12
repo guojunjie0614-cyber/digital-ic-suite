@@ -11,8 +11,8 @@
 - **微架构、RTL、验证、Formal 与基础 CDC（[`references/rtl-and-verification.md`](references/rtl-and-verification.md)）**：
   显式变化契约（位精确 / 周期重排 / 算法近似）、仅在拍语义变化时写最短两笔重叠逐拍表、按可验收硬件边界切分与 OOC 早综合、权威数据小脚本生成重复 RTL、复用规格黄金模型并交叉校验高风险数值规则（新 checker 先证明会红）、ZipCPU 触发前件 `cover` 的控制面 Formal、精简跨工具 SV 真陷阱与“只写硬件约束”的注释规则。
 - **本地硬件透视镜（`rtl_check/scripts/pre_synth_check.py`）**：
-  - `--static-only`（≤1 秒纯源码快检，不做宏展开）：每次改 RTL 零负担拦截跨工具坑（IEEE 1800 §10.3 连续赋值 impure 函数、RTL 内联初值 `logic x = expr`、`casex`/`full_case`）。
-  - 完整展开模式：Verilator/iverilog lint + Yosys 展开，**即使不传 `--budget` 也默认阻断**组合环（SCC）、多驱动冲突、未驱动输出、未豁免 latch 及缺失子报告（标 `NOT_RUN`，绝不静默填 `0`），并输出**按模块实例的硬件账本**（`FF (Reset)`、`Latch`、`MemBits`、`Mul`、`Shift`、`MuxBits`）。
+  - `--static-only`（纯源码快检，不做宏展开）：每次改 RTL 零负担拦截跨工具坑（IEEE 1800 §10.3 连续赋值 impure 函数、RTL 内联初值 `logic x = expr`、`casex`/`full_case`）。
+  - 完整展开模式（支持 `-f rtl.f` 或直接传源文件，无需先写预算 YAML）：Verilator/iverilog lint + Yosys 展开，**即使不传 `--budget` 也默认阻断**组合环（SCC）、Yosys check 报错（多驱动/常量冲突/内部未驱动）、未驱动顶层输出、未豁免 latch 及缺失子报告（标 `NOT_RUN`，绝不静默填 `0`），并输出**按模块实例的硬件账本**（`FF (Reset)`、`Latch`、`MemBits`、`Mul`、`Shift`、`MuxBits`）、逻辑存储读写端口、黑盒与宽算子/mux 热点。
 - **商业前端离线裁判（`eda_runner/scripts/audit_eda.py`）与按需远端调度（[`references/commercial-eda.md`](references/commercial-eda.md)）**：
   支持 `dc` / `vcs` / `saif` / `lec` 离线审计，统一遵循 `FAIL > NOT_RUN > INCOMPARABLE > PASS` 裁决优先级，专门拦截 `PWR-191`/`PWR-132`（即使 ICG 报 99%）、`TIM-134`、Foundry SRAM macro 漏链、阶段证据缺失、VCS `rc=0 + $fatal` 或陈旧 SAIF、覆盖率/口径不匹配的功耗对比以及 Formality 计数缺失/未比对/意外黑盒。
 
@@ -23,12 +23,12 @@
 ### 1. 本地秒级静态守卫与展开硬件账本
 
 ```bash
-# 每次改 RTL 跑 ≤1s 纯源码静态拦截
+# 每次改 RTL 跑纯源码静态拦截
 python3 -B rtl_check/scripts/pre_synth_check.py \
   --static-only --top tiny_alu_pipe -f examples/tiny_alu_pipe/rtl.f \
   --out-dir /tmp/tiny_alu_static
 
-# 完整 lint + Yosys 展开 + 按实例硬件账本 + 预算门禁
+# 完整 lint + Yosys 展开 + 按实例硬件账本 + 预算门禁（也支持直接传 .sv 文件免写 .f）
 python3 -B rtl_check/scripts/pre_synth_check.py \
   --top tiny_alu_pipe -f examples/tiny_alu_pipe/rtl.f \
   --budget examples/tiny_alu_pipe/qor_budget.yaml \
@@ -62,7 +62,7 @@ python3 -B eda_runner/scripts/audit_eda.py lec \
 
 ```bash
 python3 -B eda_runner/scripts/eda_setup.py status
-python3 -B eda_runner/scripts/eda_setup.py init --target eda-main --ssh eda-host
+python3 -B eda_runner/scripts/eda_setup.py init --target eda-main --host eda-host
 # 纯本地模式：
 python3 -B eda_runner/scripts/eda_setup.py skip --reason "local-only"
 ```

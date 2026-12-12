@@ -109,7 +109,7 @@ python3 -B "<suite>/eda_runner/scripts/eda_setup.py" status
 ```bash
 # SSH transport (key-based auth; never prompt for or store passwords)
 python3 -B "<suite>/eda_runner/scripts/eda_setup.py" init \
-  --target eda-main --ssh eda-host --set-license synopsys=27000@lic-host
+  --target eda-main --host eda-host --license synopsys=27000@lic-host
 
 # Or local helper connector (e.g. jump-host / bastion script)
 python3 -B "<suite>/eda_runner/scripts/eda_setup.py" init \
@@ -127,7 +127,7 @@ EDA="<suite>/eda_runner/scripts"
 python3 -B "$EDA/eda_preflight.py" syn-dc --level probe
 bash "$EDA/eda_job.sh" init <job> --reuse
 bash "$EDA/eda_job.sh" sync <job> ./rtl src
-bash "$EDA/eda_job.sh" run <job> syn-dc --cmd 'cd "$EDA_JOB_DIR/src/rtl" && "$EDA_TOOL_BIN" -64bit -f run.tcl'
+bash "$EDA/eda_job.sh" run <job> syn-dc --cmd 'cd "$EDA_JOB_DIR" && DC_FILELIST=src/rtl/rtl.f "$EDA_TOOL_BIN" -64bit -f src/rtl/run.tcl'
 bash "$EDA/eda_job.sh" fetch <job> ./results reports
 ```
 Template reference: [`templates/eda_tools.example.yaml`](../templates/eda_tools.example.yaml).

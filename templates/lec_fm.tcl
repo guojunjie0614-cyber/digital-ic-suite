@@ -37,6 +37,7 @@ set CONST_ZERO [env_or FM_CONST_ZERO_PINS ""]
 
 file mkdir reports
 
+set synopsys_auto_setup true
 if {[file isfile $SVF_FILE]} {
   set_svf $SVF_FILE
 } else {

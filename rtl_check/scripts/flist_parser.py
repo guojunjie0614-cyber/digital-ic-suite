@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ class Filelist:
     libexts: list[str]
     filelists: list[Path]
     base_dir: Path | None = None
+    ignored_options: list[str] = field(default_factory=list)
 
 
 def _unique(items: list) -> list:
@@ -42,7 +44,7 @@ def _unique(items: list) -> list:
 
 
 def _resolve(token: str, base: Path) -> Path:
-    expanded = Path(token).expanduser()
+    expanded = Path(os.path.expandvars(token)).expanduser()
     return (expanded if expanded.is_absolute() else base / expanded).resolve()
 
 
@@ -56,34 +58,28 @@ def resolve_library_files(files: list[Path], library_dirs: list[Path], libexts: 
     if not library_dirs:
         return files
     exts = libexts or [".sv", ".v"]
-    resolved = list(files)
+    resolved = dict.fromkeys(files)
     defined: set[str] = set()
-    queue = list(files)
-    scanned: set[Path] = set()
+    candidates: list[str] = []
 
-    while queue:
-        src = queue.pop(0)
-        if src in scanned or not src.is_file():
-            continue
-        scanned.add(src)
+    def scan(src: Path) -> None:
         clean = _strip_comments(src.read_text(errors="replace"))
         defined.update(MODULE_DECL.findall(clean))
-        for cand in INST_CANDIDATE.findall(clean):
-            if cand in SV_KEYWORDS or cand in defined:
-                continue
-            for libdir in library_dirs:
-                found = None
-                for ext in exts:
-                    candidate_path = (libdir / f"{cand}{ext}").resolve()
-                    if candidate_path.is_file():
-                        found = candidate_path
-                        break
-                if found is not None:
-                    if found not in resolved:
-                        resolved.append(found)
-                        queue.append(found)
-                    break
-    return _unique(resolved)
+        candidates.extend(INST_CANDIDATE.findall(clean))
+
+    for src in resolved:
+        if src.is_file():
+            scan(src)
+    # Explicit modules take precedence. Scanning a library adds its dependencies.
+    for cand in candidates:
+        if cand in SV_KEYWORDS or cand in defined:
+            continue
+        paths = (d / f"{cand}{ext}" for d in library_dirs for ext in exts)
+        found = next((p.resolve() for p in paths if p.is_file()), None)
+        if found and found not in resolved:
+            resolved[found] = None
+            scan(found)
+    return list(resolved)
 
 
 @dataclass
@@ -94,6 +90,7 @@ class Parser:
     library_dirs: list[Path] = field(default_factory=list)
     libexts: list[str] = field(default_factory=list)
     filelists: list[Path] = field(default_factory=list)
+    ignored_options: list[str] = field(default_factory=list)
     visited: set[tuple[Path, Path]] = field(default_factory=set)
     cwd: Path | None = None
 
@@ -118,6 +115,7 @@ class Parser:
             libexts=libexts,
             filelists=_unique(self.filelists),
             base_dir=self.cwd,
+            ignored_options=_unique(self.ignored_options),
         )
 
     def _read(self, path: Path, content_base: Path) -> None:
@@ -131,16 +129,17 @@ class Parser:
 
         tokens: list[str] = []
         for raw in path.read_text(errors="replace").splitlines():
-            line = re.sub(r"//.*$", "", raw).strip()
-            if line and not line.startswith("#"):
-                tokens.extend(shlex.split(line, comments=True))
+            lexer = shlex.shlex(raw.partition("//")[0], posix=True)
+            lexer.whitespace_split = True
+            lexer.quotes = '"'  # Apostrophes belong to SV literals.
+            tokens.extend(lexer)
 
         i = 0
         while i < len(tokens):
             tok = tokens[i]
             base = content_base
             if tok in {"-f", "-F", "-v", "-y", "-I", "-D"}:
-                if i + 1 >= len(tokens):
+                if i + 1 >= len(tokens) or tokens[i + 1].startswith(("-", "+")):
                     raise SystemExit(f"Missing argument after {tok} in {path}")
                 val = tokens[i + 1]
                 i += 2
@@ -175,7 +174,15 @@ class Parser:
                 self._add_defines(tok[2:])
             elif tok in {"-sv", "-sverilog", "+v2k"}:
                 pass
-            elif tok.startswith(("+", "-")):
+            elif tok in {"-ntb_opts", "-timescale", "-cm", "-l", "-o", "-top"}:
+                self.ignored_options.append(tok)
+                if i + 1 < len(tokens) and not tokens[i + 1].startswith(("-", "+")):
+                    i += 1
+            elif tok.startswith(("+", "-timescale=", "-debug_access", "-ntb_opts=", "-Mdir=")) or tok in {
+                "-full64", "-kdb", "-debug", "-debug_all", "-lca", "-q", "-R",
+            }:
+                self.ignored_options.append(tok)
+            elif tok.startswith("-"):
                 raise SystemExit(
                     f"Unsupported filelist option {tok!r} in {path}; "
                     "supported: -f/-F, -v, -y, +libext+, -I/+incdir+, -D/+define+"

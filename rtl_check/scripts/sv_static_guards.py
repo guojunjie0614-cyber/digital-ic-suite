@@ -61,7 +61,7 @@ TYPE_MODIFIERS = frozenset({"signed", "unsigned", "var", "packed", "automatic", 
 PORT_DIRS = frozenset({"input", "output", "inout", "ref"})
 
 PRAGMA_CASE_RE = re.compile(
-    r"(?://|/\*).*?\b(?:synopsys|pragma|synthesis)\b[^\n]*?\b(full_case|parallel_case)\b",
+    r"(?://|/\*)\s*(?:synopsys|pragma|synthesis)\s+(full_case|parallel_case)\b",
     re.IGNORECASE,
 )
 
@@ -80,43 +80,29 @@ TOKEN_RE = re.compile(
 def filter_synthesis_view(text: str) -> str:
     """Blank out lines excluded when SYNTHESIS is defined, preserving line numbers."""
     out: list[str] = []
-    # Each stack item: (kind, active) where kind is 'synth_if', 'synth_ifndef', or 'other'.
-    stack: list[tuple[str, bool]] = []
-
-    def is_active() -> bool:
-        return all(act for _, act in stack)
-
+    # Unknown configuration macros leave both possibilities visible to the scan.
+    defined = {"SYNTHESIS": True, "FORMAL": False, "SIMULATION": False}
+    stack: list[tuple[bool, bool]] = []  # active, branch definitely taken
+    translate = True
     for line in text.splitlines():
         s = line.strip()
-        m_ifdef = re.match(r"`(ifdef|ifndef)\s+([A-Za-z_][A-Za-z0-9_]*)", s)
-        if m_ifdef:
-            dir_kw, macro = m_ifdef.group(1), m_ifdef.group(2)
-            if macro == "SYNTHESIS":
-                stack.append((dir_kw, dir_kw == "ifdef"))
-            else:
-                stack.append(("other", True))
-            out.append("")
-            continue
-        if re.match(r"`elsif\b", s):
-            if stack:
-                kind, act = stack[-1]
-                if kind in ("ifdef", "ifndef"):
-                    stack[-1] = (kind, not act)
-            out.append("")
-            continue
-        if re.match(r"`else\b", s):
-            if stack:
-                kind, act = stack[-1]
-                if kind in ("ifdef", "ifndef"):
-                    stack[-1] = (kind, not act)
-            out.append("")
-            continue
-        if re.match(r"`endif\b", s):
-            if stack:
-                stack.pop()
-            out.append("")
-            continue
-        out.append(line if is_active() else "")
+        out.append("")
+        if m := re.match(r"`(ifdef|ifndef|elsif)\s+(\w+)", s):
+            directive, macro = m.groups()
+            taken = stack.pop()[1] if directive == "elsif" and stack else False
+            value = defined.get(macro)
+            if directive == "ifndef" and value is not None:
+                value = not value
+            stack.append((not taken and value is not False, taken or value is True))
+        elif re.match(r"`else\b", s) and stack:
+            stack[-1] = (not stack[-1][1], True)
+        elif re.match(r"`endif\b", s) and stack:
+            stack.pop()
+        elif all(active for active, _ in stack):
+            if m := re.match(r"//\s*(?:synopsys|synthesis)\s+translate_(off|on)\b", s, re.I):
+                translate = m[1].lower() == "on"
+            elif translate:
+                out[-1] = line
     return "\n".join(out)
 
 
@@ -352,11 +338,15 @@ def parse_function(
     # Find formal parameter list '(...)' in header if ANSI-style.
     paren_open = None
     paren_close = None
-    for i in range(start + 1, semi):
-        if tokens[i][1] == "(":
+    i = start + 1
+    while i < semi:
+        if tokens[i][1] == "[":
+            i = find_matching(tokens, i, "[", "]", semi)
+        elif tokens[i][1] == "(":
             paren_open = i
             paren_close = find_matching(tokens, i, "(", ")", semi)
             break
+        i += 1
 
     name_end = paren_open if paren_open is not None else semi
     fn_name = None
@@ -471,9 +461,9 @@ def analyze_module(
     while i < m_end:
         k, v, ln = tokens[i]
 
-        if v == "function":
+        if v in ("function", "task"):
             f_end = i + 1
-            while f_end < m_end and tokens[f_end][1] != "endfunction":
+            while f_end < m_end and tokens[f_end][1] != "end" + v:
                 if tokens[f_end][1] == "casex":
                     findings.append({
                         "rule": "unsafe_case",
@@ -482,17 +472,11 @@ def analyze_module(
                         "message": "avoid `casex` in synthesizable RTL (treats input X/Z as don't-care); use `unique case (...) inside`",
                     })
                 f_end += 1
-            parsed = parse_function(tokens, i, f_end, user_types)
-            if parsed:
-                funcs[parsed["name"]] = parsed
+            if v == "function":
+                parsed = parse_function(tokens, i, f_end, user_types)
+                if parsed:
+                    funcs[parsed["name"]] = parsed
             i = f_end + 1
-            continue
-
-        if v == "task":
-            t_end = i + 1
-            while t_end < m_end and tokens[t_end][1] != "endtask":
-                t_end += 1
-            i = t_end + 1
             continue
 
         if v in ("always", "always_ff", "always_comb", "always_latch", "initial", "final"):
@@ -607,7 +591,10 @@ def analyze_module(
             i = s_end + 1
             continue
 
-        if v in RTL_INLINE_INIT_TYPES or v in user_types:
+        package_type = k == "ID" and i + 2 < m_end and tokens[i + 1][1] == "::" and tokens[i + 2][0] == "ID"
+        if v in RTL_INLINE_INIT_TYPES or v in user_types or package_type:
+            if package_type:
+                i += 2
             s_end = find_semi(tokens, i, m_end)
             v_names, inits = extract_decl_names(tokens, i + 1, s_end, user_types, stop_on_init=True)
             signals.update(v_names)
@@ -716,6 +703,9 @@ def check_file(path: Path, base_dir: Path | None = None) -> list[dict]:
             })
 
     clean = strip_comments_and_strings(synth_raw)
+    # A header included in a module may contain only declarations or tasks.
+    if path.suffix.lower() in {".vh", ".svh"} and not re.search(r"\b(?:module|macromodule|package|interface|class)\b", clean):
+        clean = "module header; " + clean + " endmodule"
     tokens = tokenize(clean)
     n = len(tokens)
     i = 0
@@ -735,12 +725,12 @@ def check_file(path: Path, base_dir: Path | None = None) -> list[dict]:
 
 def run_static_guards(sources: list[Path], base_dir: Path | None = None) -> dict:
     """Run cross-tool static guards across all resolved RTL files."""
-    sv_files = [p for p in sources if p.is_file() and p.suffix.lower() in {".v", ".sv"}]
+    sv_files = [p for p in sources if p.is_file() and p.suffix.lower() in {".v", ".sv", ".vh", ".svh"}]
     findings: list[dict] = []
     for path in sv_files:
         findings.extend(check_file(path, base_dir))
     return {
-        "status": "fail" if findings else "pass",
+        "status": "not_run" if not sv_files else "fail" if findings else "pass",
         "files_checked": len(sv_files),
         "findings": findings,
     }
