@@ -603,32 +603,7 @@ class RtlCheckIntegrationTests(unittest.TestCase):
     def test_tiny_alu_pipe_aligns_addends_across_stall(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tb = Path(tmp) / "tb_alu.sv"
-            tb.write_text("""module tb_alu;
-  logic clk_i, rst_ni, in_valid_i, in_ready_o, out_valid_o, out_ready_i;
-  logic [7:0] a_i, b_i;
-  logic [15:0] c_i;
-  logic [16:0] y_o;
-  tiny_alu_pipe dut (.*);
-  initial clk_i = 0;
-  initial forever #5 clk_i = ~clk_i;
-  initial begin
-    rst_ni = 0; in_valid_i = 0; out_ready_i = 0;
-    @(negedge clk_i);
-    rst_ni = 1; in_valid_i = 1; a_i = 2; b_i = 3; c_i = 7;
-    @(posedge clk_i); if (!in_ready_o || out_valid_o) $fatal(1, "first input");
-    @(negedge clk_i); a_i = 255; b_i = 255; c_i = 1024;
-    @(posedge clk_i); if (!in_ready_o || out_valid_o) $fatal(1, "second input");
-    @(negedge clk_i); in_valid_i = 0; c_i = 0;
-    @(posedge clk_i); if (!out_valid_o || y_o !== 17'd13 || in_ready_o) $fatal(1, "stall");
-    @(negedge clk_i); out_ready_i = 1;
-    @(posedge clk_i); if (!out_valid_o || y_o !== 17'd13) $fatal(1, "first result");
-    @(posedge clk_i); if (!out_valid_o || y_o !== 17'd66049) $fatal(1, "second result");
-    @(posedge clk_i); if (out_valid_o) $fatal(1, "extra result");
-    $display("PASS: aligned addends");
-    $finish;
-  end
-endmodule
-""")
+            shutil.copyfile(ROOT / "examples/tiny_alu_pipe/tb_alu.sv", tb)
             self.run_sim(tb, "PASS: aligned addends", ROOT / "examples/tiny_alu_pipe/tiny_alu_pipe.sv")
 
     def test_pre_synth_check_blocks_impure_continuous_assign_function(self) -> None:

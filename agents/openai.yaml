@@ -1,4 +1,4 @@
 interface:
   display_name: "Digital IC Suite"
-  short_description: "Pure digital IC front-end: macro-architecture DSE, microarchitecture, SV RTL, static/elaboration hardware ledgers, verification/formal, and DC/VCS-SAIF/LEC auditing."
-  default_prompt: "Use $digital-ic-suite for digital IC front-end macro-architecture DSE, RTL design/refactor, verification/formal, local hardware-ledger checks, and commercial DC/VCS-SAIF/LEC audits."
+  short_description: "Design RTL, test early and qualify synthesis and energy"
+  default_prompt: "Use $digital-ic-suite to design synthesizable RTL, verify the affected behavior with a focused test and run commercial EDA when the requested result requires it."

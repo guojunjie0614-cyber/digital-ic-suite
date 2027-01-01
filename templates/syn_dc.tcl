@@ -14,6 +14,7 @@
 #   DC_IO_DELAY          Input/output external delay (default: 0.2 * DC_CLK_PERIOD)
 #   DC_SDC_FILE          External SDC file (overrides default single-clock constraints)
 #   DC_MACRO_DBS         Additional macro/SRAM .db files for link_library
+#   DC_EXPECT_MACROS     Tcl list of reference globs and counts, e.g. "SRAM_* 6 ROM_* 1"
 #   DC_SYNC_RESET_PORTS  Synchronous reset ports (timed normally; NEVER false-pathed!)
 #   DC_ASYNC_RESET_PORTS Asynchronous reset input ports (cuts external port async assertion path ONLY)
 #   DC_GATE_CLOCK        1 to enable ICG insertion via compile_ultra -gate_clock (default: 1)
@@ -41,6 +42,7 @@ set TOP        [require_env DC_TOP]
 set FILELIST   [require_env DC_FILELIST]
 set LIB_DBS    [require_env DC_LIB_DB]
 set MACRO_DBS  [env_or DC_MACRO_DBS ""]
+set EXPECT_MACROS [env_or DC_EXPECT_MACROS ""]
 set CLK_PORT   [env_or DC_CLK_PORT clk]
 set CLK_PERIOD [require_env DC_CLK_PERIOD]
 set UNCERT     [require_env DC_UNCERTAINTY]
@@ -68,7 +70,7 @@ foreach db [concat $LIB_DBS $MACRO_DBS] {
 set_app_var search_path [lsort -unique [concat $search_path $search_dirs]]
 set_app_var target_library $LIB_DBS
 set_app_var synthetic_library dw_foundation.sldb
-set_app_var link_library [concat [list "*" dw_foundation.sldb] $LIB_DBS $MACRO_DBS]
+set_app_var link_library [concat [list "*"] $LIB_DBS $MACRO_DBS [list dw_foundation.sldb]]
 
 if {![file isfile $FILELIST]} {
   puts stderr "ERROR: DC_FILELIST not found: $FILELIST"
@@ -92,7 +94,7 @@ if {![link]} {
 uniquify
 
 redirect reports/check_design_pre.rpt { check_design }
-redirect reports/references_pre.rpt   { report_reference -hierarchy }
+redirect reports/references_pre.rpt   { report_reference -hierarchy -nosplit }
 
 if {$SDC_FILE ne ""} {
   if {![file isfile $SDC_FILE]} {
@@ -129,6 +131,18 @@ if {$SDC_FILE ne ""} {
   }
 }
 
+if {[sizeof_collection [all_clocks]] == 0} {
+  puts stderr "ERROR: no clocks defined for $TOP"
+  exit 1
+}
+foreach {pattern expected} $EXPECT_MACROS {
+  set actual [sizeof_collection [get_cells -quiet -hierarchical -filter "ref_name =~ $pattern"]]
+  if {![string is integer -strict $expected] || $actual != $expected} {
+    puts stderr "ERROR: $pattern expected $expected instances, found $actual"
+    exit 1
+  }
+}
+
 # Separate I/O paths from internal REG2REG paths so estimated IO budgets do not mask core timing.
 set core_regs [all_registers -edge_triggered]
 if {[sizeof_collection $core_regs] > 0} {
@@ -145,7 +159,20 @@ if {[sizeof_collection [all_inputs]] > 0 && [sizeof_collection [all_outputs]] > 
 }
 
 redirect reports/check_timing_pre.rpt {
-  check_timing -include {no_clock unconstrained_endpoints loops generated_clocks}
+  check_timing
+}
+
+# Require actual timing checks before using this elaboration for optimization.
+foreach path {reports/check_design_pre.rpt reports/check_timing_pre.rpt} {
+  set fh [open $path r]
+  set body [read $fh]
+  close $fh
+  if {[string trim $body] eq "" ||
+      ($path eq "reports/check_timing_pre.rpt" && ![regexp {Checking '?unconstrained_endpoints} $body]) ||
+      [regexp -nocase -line {^Error:|LINT-58\)|LINT-59\)|unable to resolve reference|[1-9][0-9]* (register/latch pins? with no clock|endpoints? which (are|is) not constrained|unconstrained endpoints?|combinational loops?)} $body]} {
+    puts stderr "ERROR: design or timing setup failed, see $path"
+    exit 1
+  }
 }
 
 if {$PREFLIGHT_ONLY eq "1"} {
@@ -165,11 +192,14 @@ if {$NO_AUTOUNGROUP eq "1"} {
 if {$GATE_CLK eq "1"} {
   lappend compile_cmd -gate_clock
 }
-eval $compile_cmd
+if {![eval $compile_cmd]} {
+  puts stderr "ERROR: compile_ultra failed"
+  exit 1
+}
 
 redirect reports/check_design_post.rpt { check_design }
 redirect reports/check_timing_post.rpt {
-  check_timing -include {no_clock unconstrained_endpoints loops generated_clocks}
+  check_timing
 }
 redirect reports/qor.rpt               { report_qor }
 redirect reports/area.rpt              { report_area -hierarchy }
@@ -177,11 +207,16 @@ redirect reports/power.rpt             { report_power -hierarchy }
 redirect reports/timing_setup.rpt      { report_timing -delay_type max -max_paths 20 -nets -transition_time -capacitance }
 redirect reports/timing_hold.rpt       { report_timing -delay_type min -max_paths 20 -nets -transition_time -capacitance }
 redirect reports/constraints.rpt       { report_constraint -all_violators }
-redirect reports/references.rpt        { report_reference -hierarchy }
+redirect reports/references.rpt        { report_reference -hierarchy -nosplit }
 if {$GATE_CLK eq "1"} {
   redirect reports/clock_gating.rpt    { report_clock_gating -gating_elements }
 }
-redirect reports/removed_flops.rpt     { report_compile_options; report_transformed_registers }
+redirect reports/compile_options.rpt { report_compile_options }
+if {[llength [info commands report_transformed_registers]]} {
+  redirect reports/removed_flops.rpt { report_transformed_registers }
+} else {
+  puts "NOT_RUN: optional report_transformed_registers unavailable in this DC version"
+}
 redirect reports/latches.rpt {
   foreach_in_collection latch [all_registers -level_sensitive] {
     puts [get_object_name $latch]
@@ -192,5 +227,6 @@ write -format verilog -hierarchy -output out/${TOP}_syn.v
 write -format ddc     -hierarchy -output out/${TOP}_syn.ddc
 write_sdc out/${TOP}_syn.sdc
 set_svf -off
+puts "DC_COMPILE_DONE $TOP"
 
 quit

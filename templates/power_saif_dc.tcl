@@ -1,14 +1,14 @@
-# Synopsys Design Compiler activity-driven early power analysis template
-# (supports both native VCS RTL-SAIF and high-coverage VCD -> vcd2saif outputs).
+# Synopsys Design Compiler power analysis using mapped activity by default.
 #
 # Required env:
-#   DC_DDC          Path to synthesized .ddc (compiled with saif_map -start)
+#   DC_DDC          Matching .ddc (RTL mode requires saif_map -start during synthesis)
 #   DC_LIB_DB       Space-separated target .db library path(s)
 #   POWER_CASE      Short label for output report filenames (e.g. workload_vcd)
 #   POWER_SAIF      Input backward SAIF path
 #   SAIF_INSTANCE   TB hierarchy path to DUT instance (e.g. tb_top/dut)
 #
 # Optional env:
+#   POWER_ACTIVITY  gls for mapped names (default), rtl for RTL name mapping
 #   DC_MACRO_DBS    Additional macro/SRAM .db files for link_library
 #   DC_SDC_FILE     External SDC file (re-applied if not already embedded)
 #   POWER_RPT_DIR   Output directory (default: reports_power)
@@ -34,6 +34,11 @@ set MACRO_DBS  [env_or DC_MACRO_DBS ""]
 set SDC_FILE   [env_or DC_SDC_FILE ""]
 set POWER_CASE [require_env POWER_CASE]
 set POWER_SAIF [require_env POWER_SAIF]
+set ACTIVITY   [env_or POWER_ACTIVITY gls]
+if {$ACTIVITY ni {gls rtl}} {
+  puts stderr "ERROR: POWER_ACTIVITY must be gls or rtl"
+  exit 2
+}
 set INST_PATH  [require_env SAIF_INSTANCE]
 set RPT_DIR    [env_or POWER_RPT_DIR reports_power]
 
@@ -47,7 +52,7 @@ set_app_var search_path [lsort -unique $search_dirs]
 set_app_var target_library $LIB_DBS
 set_app_var link_library [concat [list "*"] $LIB_DBS $MACRO_DBS]
 
-saif_map -start
+if {$ACTIVITY eq "rtl"} { saif_map -start }
 if {![file isfile $DDC_FILE]} {
   puts stderr "ERROR: DC_DDC not found: $DDC_FILE"
   exit 2
@@ -72,20 +77,29 @@ if {$SDC_FILE ne ""} {
 
 reset_switching_activity
 
+set read_cmd [list read_saif -input $POWER_SAIF -instance_name $INST_PATH]
+if {$ACTIVITY eq "rtl"} { lappend read_cmd -auto_map_names }
 redirect -tee $RPT_DIR/read_saif_${POWER_CASE}.rpt {
-  read_saif -input $POWER_SAIF -instance_name $INST_PATH -auto_map_names
+  set annotated [eval $read_cmd]
 }
-redirect $RPT_DIR/saif_map_${POWER_CASE}.rpt {
-  saif_map -report -rtl_summary -missing_rtl
+if {!$annotated} {
+  puts stderr "ERROR: read_saif failed for $INST_PATH"
+  exit 1
+}
+if {$ACTIVITY eq "rtl"} {
+  redirect $RPT_DIR/saif_map_${POWER_CASE}.rpt {
+    saif_map -report -rtl_summary -missing_rtl
+  }
 }
 redirect $RPT_DIR/report_saif_${POWER_CASE}.rpt {
-  report_saif -hierarchy
+  report_saif
 }
 redirect -tee $RPT_DIR/power_${POWER_CASE}.rpt {
-  report_power -hierarchy
+  report_power -hierarchy -nosplit
 }
 redirect $RPT_DIR/power_groups_${POWER_CASE}.rpt {
   report_power -groups {memory black_box clock_network register sequential combinational}
 }
 
+puts "POWER_DONE $POWER_CASE ($ACTIVITY)"
 quit

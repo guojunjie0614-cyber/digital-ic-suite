@@ -1,69 +1,82 @@
 ---
 name: digital-ic-suite
 description: >
-  Pure digital IC front-end engineering: macro-architecture DSE, microarchitecture,
-  synthesizable Verilog/SystemVerilog RTL, cross-tool static/elaboration gates,
-  simulation & formal verification, basic CDC, DC front-end synthesis, VCS/SAIF
-  power analysis, and Formality LEC. Use for 芯片/IP 宏观架构设计、数字 IC 前端
-  RTL 设计与重构、既有 RTL 体检与优化、验证/Formal、面积功耗时序 PPA 优化、综合与功耗分析.
+  Digital IC front-end design and verification. Use for synthesizable Verilog/SystemVerilog,
+  RTL debugging, low-cost functional checks, architecture tradeoffs, CDC, formal, DC
+  synthesis, native GLS-SAIF energy and PPA.
+  适用于数字芯片架构、RTL 编写与优化、验证、综合、时序及功耗分析。
 ---
 
-# Digital IC Suite (Front-End)
+# Digital IC Suite
 
-Locate existing specs, RTL filelists, regression scripts, and EDA entrypoints first;
-reuse them instead of inventing parallel flows. `<suite>` is the directory containing
-this `SKILL.md`. Pick the matching entry below and advance on machine-checked evidence.
+Start with the requested deliverable and the project's own build and test targets.
+For analysis or review, inspect existing sources and reports read-only. For implementation,
+work in the existing flow. Respect mandatory project checks. Do not start an architecture
+study, full-chip precheck or commercial run merely because the request mentions RTL.
 
-## Macro-Architecture Design (0->1 IP or Major Re-Architecture)
-- Build a minimal reproducible analytical model of the textbook baseline first to expose
-  the dominant physical bottleneck(s), then compare structurally distinct candidates using
-  orthogonal hardware levers before touching RTL.
-- Red-team hidden mux/control/port-peak overhead and verify bit-exact accuracy on a
-  spec-derived golden model before locking the architecture. Read [`references/system-architecture.md`](references/system-architecture.md).
+## Design before coding
 
-## New Module (Greenfield Block)
-- Lock ports, legal inputs, and observable outcomes; write a minimal 2-transaction cycle
-  table whenever handshake, latency, shared-port, or stall semantics change.
-- Prove new checkers fail red first on a deliberate bad response (dropped/duplicated beat
-  or wrong rounding tie), then connect RTL.
-- Implement and elaborate the highest-risk slice first; partition by state ownership and
-  verifiable hardware boundaries (not arbitrary line counts).
-- Generate repetitive CSR/LUT/bank-wrapper RTL from one authoritative data source with a
-  small script, and verify generated output independently.
+- Read the relevant spec, caller and testbench. Identify the accepted input, visible
+  output, latency, reset behavior and any allowed change. Preserve the interface by default.
+- Account for work per cycle, peak simultaneous accesses, and the longest data and
+  control paths. Fit the datapath to the available ports and timing budget. Look for
+  wide selection trees, redundant movement and idle switching before adding hardware.
+- Give each state element one writer. Use nonblocking clocked updates, complete combinational
+  assignments and explicit next-state priority. Reset control and any data visible before
+  a valid write. Keep data, valid and sidebands aligned through stalls and flushes.
+- Size and sign operands before arithmetic. Make carry, truncation, rounding, saturation
+  and index bounds explicit. Match memory latency, collision behavior and ports to the macro.
+- Use the canonical filelist, defines, package order, parameters and constraints. Keep
+  synthesizable RTL, models and test code separate. Update affected callers and tests
+  together. Keep generated outputs in the project's run directory. Comment hardware intent.
+- For a new block, build the smallest useful end-to-end path first. For a fix, use the
+  failing vector or first divergent cycle as the regression. Avoid unrelated refactors.
 
-## Existing RTL Audit & PPA Optimization
-- Read interfaces and dataflow first, preserve existing behavior by default, and lock the
-  Change Contract (bit-exact vs. cycle-reordered vs. algorithmic change) before editing.
-- Reuse the project's `-f` filelist — or pass source file(s) directly to `pre_synth_check.py`
-  without a budget YAML — to inspect the hardware ledger before proposing changes.
-- Prioritize high-leverage hardware smells: unnecessary datapath resets, broken memory
-  inference or exploded read/write ports, oversized multipliers/mux trees, high non-clk/rst
-  control fanout, and pipeline data-alignment bugs.
-- Report only the top actionable findings with source location, hardware cost, minimal edit,
-  and how to prove behavior stayed intact; verify cross-boundary PPA on same-tuple runs.
+## Catch mistakes with one focused test
 
-## Local Bug Fix
-- Reproduce the first failing cycle/output before editing, fix directly, and rerun.
-- Run structural elaboration whenever cycle semantics, state, widths, or storage topology changed.
+Run the smallest existing target that builds the affected configuration and checks its
+observable behavior. A self-checking simulation that already compiles the change covers
+both steps. Batch related edits and rerun when inputs to the result change.
+Use the project's simulator, or Verilator for a new lightweight check. Keep four-state
+simulation where X behavior, initialization or library models matter. Use an independent
+bit-exact reference for numerical outputs. See the [pipeline example](examples/tiny_alu_pipe/tb_alu.sv).
 
-## Commercial Front-End Synthesis, Power & LEC
-- Load [`references/commercial-eda.md`](references/commercial-eda.md) only when running
-  or auditing commercial DC/VCS-SAIF/Formality flows.
-- Reuse project libraries, SDC, and scripts; run DC preflight (`DC_PREFLIGHT_ONLY=1`)
-  before `compile_ultra`, and verdict every commercial run with
-  `eda_runner/scripts/audit_eda.py dc|vcs|saif|lec` (never trust exit code `0` alone).
+| Change or request | Evidence to obtain |
+| --- | --- |
+| Documentation, comments or build metadata | Check the changed links or affected build entry. Skip unrelated RTL tools. |
+| Arithmetic or combinational RTL | Compare with an independent expected value at the changed boundary, e.g. overflow or a negative tie. |
+| Pipeline, handshake, reset or storage | Exercise the affected sequence, e.g. stall and drain, first beat after reset or a port collision. Check order, latency and data. |
+| Interface, parameter or integration change | Build the consuming parent with the actual options and exercise the affected path. |
+| CDC, arbitration or complex control | Check the protocol and reset release. Use focused assertions or BMC with a reachable trigger when simulation leaves a specific invariant untested. |
+| Structural audit, resource budget or suspected hardware issue | Inspect the relevant report. Use scoped Yosys elaboration when it answers an open structural question. |
 
-## Gate Rules
-- Fast RTL edit check: run `rtl_check/scripts/pre_synth_check.py --static-only` (raw source
-  scan without macro/ifdef expansion; does not overwrite the full QoR baseline).
-- Structural edits / RTL audits: run full `pre_synth_check.py` (`-f rtl.f` or direct source
-  files; blocks SCC, Yosys check problems/multi-drivers/undriven nets, unwaived latches,
-  missing reports, and prints per-instance FF/Reset/Memory-port/operator/mux hotspots).
-- High-risk control/handshake changes: add targeted BMC + trigger-precondition `cover`
-  (ordinary local edits do not require full formal).
-- CDC edits: verify source/destination domains, crossing protocol, and reset release.
-- Mark missing required evidence `NOT_RUN` (never `0`); report only verified checks.
+If there is no relevant test, add a small directed check for changed behavior where feasible.
+A source scan or successful build alone cannot establish functional correctness. Report
+the observed result, any failure and missing required evidence (`NOT_RUN`). Do not waive
+diagnostics or weaken assertions to shorten a run.
 
-Load on demand: [`references/system-architecture.md`](references/system-architecture.md)
-| [`references/rtl-and-verification.md`](references/rtl-and-verification.md)
-| [`references/commercial-eda.md`](references/commercial-eda.md).
+## Decide when to escalate
+
+- [RTL and verification](references/rtl-and-verification.md) covers numerical details,
+  protocol checks, CDC and optional tools. Use `pre_synth_check.py --static-only`
+  for a source-level concern. Yosys and sv2v are opt-in diagnostics. Keep them out of
+  routine development and the DC path unless explicitly required or investigating a
+  concrete structural question. Start at the affected module.
+- [Architecture exploration](references/system-architecture.md) applies to new IP architecture
+  or major redesign. Compare viable alternatives against the same workload and constraints.
+
+## Commercial acceptance
+
+Before a full PPA run, confirm the intended top and configuration, passing functional
+regression for affected modes, and no unresolved functional or structural blockers.
+If the user requests a diagnostic run on a failing design, label it as such.
+
+Use the [commercial flow](references/commercial-eda.md) on the target server. Build
+from current RTL for a fresh run. Check binding and constraints before optimization
+in the same session when supported. Report setup and hold separately. Run LEC on request
+or when required by the project.
+
+For energy, use native GLS-SAIF from the mapped DUT with online memory counters where
+needed. Check case completion, correct outputs and cycles, capture window, annotation
+and power units. Use full VCD for diagnosis or a demonstrated capture problem. A
+successful command alone does not qualify a power result.

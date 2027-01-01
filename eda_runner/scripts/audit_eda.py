@@ -31,7 +31,7 @@ DC_PREFLIGHT_DONE_RE = re.compile(
     re.IGNORECASE,
 )
 DC_CHECK_TIMING_RAN_RE = re.compile(
-    r"Information:\s*Checking\s+'(?:no_clock|unconstrained_endpoints|loops|generated_clocks)'",
+    r"Information:\s*Checking\s+'?(?:no_clock|unconstrained_endpoints|loops|generated_clocks)\b",
     re.IGNORECASE,
 )
 DC_WNS_SLACK_RE = re.compile(r"Critical Path Slack\s*:\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
@@ -65,6 +65,7 @@ MACRO_SPEC_RE = re.compile(r"^(.+?)(>=|<=|=)(\d+)$")
 # --- VCS regexes ---
 DEFAULT_VCS_PASS_PATTERN = r"(?m)^\s*(?:\[[^\]]+\]\s*)?(?:(?:TEST|SIM(?:ULATION)?|CASE\s+\S+)\s+)?PASS(?:ED)?(?:\b|[:!\s])"
 VCS_FATAL_PATTERNS = (
+    ("initreg", re.compile(r"Warning-\[VICSE\]")),
     ("fatal", re.compile(r"\$fatal\b|\bFatal\s*[-:]|\bUVM_FATAL\s*:\s*[1-9]\d*", re.IGNORECASE)),
     ("error", re.compile(r"^[ \t]*Error-\[|\bError\s*:|\bUVM_ERROR\b(?![ \t]*:[ \t]*0+[ \t]*$)", re.I | re.M)),
     ("assert", re.compile(r"\bASSERT(?:ION)?\s+FAILED\b|Assertion\s+\S+\s+failed", re.IGNORECASE)),
@@ -82,25 +83,20 @@ VCS_FATAL_PATTERNS = (
 )
 
 # --- SAIF / Power regexes ---
-SAIF_PORT_RE = re.compile(
-    r"(?:Primary\s+Inputs|Input\s+Ports|Ports)\s*[:|]?\s*(\d+)\s*/\s*(\d+)\s*\(([0-9]+(?:\.[0-9]+)?)\s*%\)",
-    re.IGNORECASE,
+SAIF_RATIO_RE = re.compile(
+    r"^[ \t|]*(?:(?:Total|Annotated)\s+)?(Primary Inputs|Input Ports|Ports|Pins|Nets)"
+    r"\s*[:|]?\s*(\d+)\s*/\s*(\d+)\s*\([\d.]+\s*%\)", re.I | re.M
 )
-SAIF_PIN_RE = re.compile(
-    r"^[ \t|]*(?:(?:Total|Annotated)\s+)?(?:Pins|Nets)\s*[:|]?\s*(\d+)\s*/\s*(\d+)\s*\(([0-9]+(?:\.[0-9]+)?)\s*%\)",
-    re.IGNORECASE | re.MULTILINE,
+SAIF_ANNOT_RE = re.compile(
+    r"\bAnnotated\s+(\d+)\s+out\s+of\s+(\d+)\s+(ports?|pins?|nets?)\b", re.I
 )
-SAIF_ANNOT_PORT_RE = re.compile(
-    r"Annotated\s+(\d+)\s+out\s+of\s+(\d+)\s+ports?\b.*?([0-9]+(?:\.[0-9]+)?)\s*%",
-    re.IGNORECASE,
-)
-SAIF_ANNOT_PIN_RE = re.compile(
-    r"\bAnnotated\s+(\d+)\s+out\s+of\s+(\d+)\s+(?:pins?|nets?|objects?)\b.*?([0-9]+(?:\.[0-9]+)?)\s*%",
-    re.IGNORECASE,
+# DC report_saif columns: directly annotated, default, propagated, total.
+SAIF_DC_RE = re.compile(
+    r"^[ \t]*(Ports|Pins|Nets)[ \t]+(\d+)\s*\([\d.]+%\)"
+    r"(?:[ \t]+\d+\s*\([\d.]+%\)){2}[ \t]+(\d+)[ \t]*$", re.I | re.M
 )
 SAIF_PCT_KV_RE = re.compile(
-    r"\b(port|pin|net)\w*\s+(?:annotation|coverage)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)\s*%",
-    re.IGNORECASE,
+    r"\b(ports?|pins?|nets?)\s+(?:annotation|coverage)\s*[:=]\s*(\d+(?:\.\d+)?)\s*%", re.I
 )
 POWER_TOTAL_ONLY_RE = re.compile(
     r"\bTotal\s+Power\s*=\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?\d+)?)\s*(pW|nW|uW|mW|W)\b",
@@ -243,7 +239,11 @@ def audit_dc(args: argparse.Namespace) -> dict:
     if DC_ERROR_RE.search(log_text):
         err_lines = [ln.strip() for ln in log_text.splitlines() if DC_ERROR_RE.match(ln)]
         failures.append(f"DC reported {len(err_lines)} Error line(s): {err_lines[0][:160]}")
-    if re.search(r"unresolved\s+reference|Unable to resolve reference", log_text, re.IGNORECASE):
+    # dc_shell echoes Tcl guards and their error messages even on successful runs.
+    if re.search(
+        r"^[ \t]*(?:(?:Warning|Error|Information):[^\n]*)?(?:unresolved\s+reference|unable to resolve reference)",
+        log_text, re.I | re.M,
+    ):
         failures.append("unresolved reference detected in DC log")
 
     code_counts: dict[str, int] = {}
@@ -348,9 +348,14 @@ def audit_dc(args: argparse.Namespace) -> dict:
         if worst_slack < -args.max_wns_violation:
             failures.append(f"setup timing violation: worst slack = {worst_slack:.4f}")
 
-    groups, design = [], []
+    groups, design, hold = [], [], []
     in_design = False
     for line in qor_text.splitlines():
+        # DC prints an independent "Design (Hold)" row after the setup summary.
+        if re.search(r"Design\s+\(Hold\)", line, re.I):
+            if m := DC_VIOL_PATHS_RE.search(line):
+                hold.append(int(m[1]))
+            continue
         if DC_DESIGN_WNS_RE.search(line):
             in_design = True
         elif re.search(r"\bPath Group\b|Critical Path Slack", line, re.I):
@@ -358,6 +363,10 @@ def audit_dc(args: argparse.Namespace) -> dict:
         if m := DC_VIOL_PATHS_RE.search(line):
             (design if in_design or re.search(r"\bDesign\b", line, re.I) else groups).append(int(m[1]))
             in_design = False
+    if hold:
+        metrics["hold_violating_paths"] = max(hold)
+        if max(hold):
+            failures.append(f"hold timing violation: {max(hold)} violating path(s)")
     if groups or design:
         total_viol = max(sum(groups), max(design, default=0))
         metrics["violating_paths"] = total_viol
@@ -464,9 +473,22 @@ def audit_vcs(args: argparse.Namespace) -> dict:
 
     case_matched: bool | None = None
     if args.case:
-        case_matched = args.case in text
+        # A startup banner cannot borrow another workload's PASS. Also accept
+        # the single-case "Running NAME" followed by a generic PASS summary.
+        label = re.compile(r"(?<![\w.-])" + re.escape(args.case) + r"(?![\w.-])")
+        running = False
+        case_matched = False
+        for line in text.splitlines():
+            if re.match(r"^\s*(?:Running|START)\s+", line):
+                running = bool(label.search(line))
+                if running:
+                    case_matched = False
+            if pass_re.search(line):
+                if label.search(line) or (running and re.match(r"^\s*PASS(?:ED)?(?:\s*$|:\s+all\b)", line)):
+                    case_matched = True
+                running = False
         if not case_matched:
-            failures.append(f"VCS log does not match expected case {args.case!r}")
+            failures.append(f"no completion for requested VCS case {args.case!r}")
 
     saif_fresh: bool | None = None
     if args.saif:
@@ -497,29 +519,24 @@ def audit_vcs(args: argparse.Namespace) -> dict:
 
 
 def _extract_saif_metrics(saif_text: str, power_text: str | None) -> dict:
-    port_pct: float | None = None
-    pin_pct: float | None = None
-    annotated_ports: int | None = None
-    total_ports: int | None = None
-    annotated_pins: int | None = None
-    total_pins: int | None = None
-
-    if m := SAIF_PORT_RE.search(saif_text):
-        annotated_ports, total_ports, port_pct = int(m.group(1)), int(m.group(2)), float(m.group(3))
-    elif m := SAIF_ANNOT_PORT_RE.search(saif_text):
-        annotated_ports, total_ports, port_pct = int(m.group(1)), int(m.group(2)), float(m.group(3))
-
-    if m := SAIF_PIN_RE.search(saif_text):
-        annotated_pins, total_pins, pin_pct = int(m.group(1)), int(m.group(2)), float(m.group(3))
-    elif m := SAIF_ANNOT_PIN_RE.search(saif_text):
-        annotated_pins, total_pins, pin_pct = int(m.group(1)), int(m.group(2)), float(m.group(3))
-
-    for kind, pct_s in SAIF_PCT_KV_RE.findall(saif_text):
-        low = kind.lower()
-        if low.startswith("port") and port_pct is None:
-            port_pct = float(pct_s)
-        elif low.startswith(("pin", "net")) and pin_pct is None:
-            pin_pct = float(pct_s)
+    # Prefer counts: DC can display 100.00% with unannotated objects.
+    coverage = {}
+    for pattern in (SAIF_DC_RE, SAIF_RATIO_RE, SAIF_ANNOT_RE):
+        for m in pattern.finditer(saif_text):
+            if pattern is SAIF_ANNOT_RE:
+                direct, total, label = m.groups()
+            else:
+                label, direct, total = m.groups()
+            kind = label.lower().rstrip("s")
+            if kind in ("primary input", "input port"):
+                kind = "port"
+            n, count = int(direct), int(total)
+            coverage.setdefault(kind, (n, count, 100.0 * n / count if count else 0.0))
+    for label, pct in SAIF_PCT_KV_RE.findall(saif_text):
+        coverage.setdefault(label.lower().rstrip("s"), (None, None, float(pct)))
+    annotated_ports, total_ports, port_pct = coverage.get("port", (None, None, None))
+    annotated_pins, total_pins, pin_pct = coverage.get("pin", (None, None, None))
+    annotated_nets, total_nets, net_pct = coverage.get("net", (None, None, None))
 
     power_mw: float | None = None
     if power_text:
@@ -538,11 +555,28 @@ def _extract_saif_metrics(saif_text: str, power_text: str | None) -> dict:
                     l_val, l_unit = leak_matches[-1]
                     power_mw = round(_power_to_mw(float(d_val), d_unit) + _power_to_mw(float(l_val), l_unit), 6)
 
+        # DC report_power -hierarchy gives the unit in the header and puts
+        # the top-level total on the first row, followed by child instances.
+        if power_mw is None:
+            unit = re.search(r"Dynamic Power Units\s*=\s*1\s*(pW|nW|uW|mW|W)\b", power_text)
+            top = re.search(
+                r"^Hierarchy\s+Power\s+Power\s+Power\s+Power\s+%\s*\n-+\n"
+                r"\S+\s+\S+\s+\S+\s+\S+\s+(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s+100(?:\.0+)?\s*$",
+                power_text, re.M,
+            )
+            if unit and top:
+                power_mw = _power_to_mw(float(top[1]), unit[1])
+
     annotated_objs = annotated_pins if annotated_pins is not None else annotated_ports
     total_objs = total_pins if total_pins is not None else total_ports
     return {
         "port_pct": port_pct,
         "pin_pct": pin_pct,
+        "net_pct": net_pct,
+        "annotated_pins": annotated_pins,
+        "total_pins": total_pins,
+        "annotated_nets": annotated_nets,
+        "total_nets": total_nets,
         "annotated_ports": annotated_ports,
         "total_ports": total_ports,
         "annotated_objects": annotated_objs,
@@ -587,26 +621,22 @@ def audit_saif(args: argparse.Namespace) -> dict:
         not_run.append("could not parse Total Power (or Dynamic + Leakage pair) from power report")
 
     if metrics["power_mw"] is not None and args.cycles is not None and args.period_ns is not None:
-        metrics["energy_uj"] = round(metrics["power_mw"] * args.cycles * args.period_ns * 1e-6, 6)
+        metrics["energy_uj"] = metrics["power_mw"] * args.cycles * args.period_ns * 1e-6
     else:
         metrics["energy_uj"] = None
 
-    if metrics["port_pct"] is None and metrics["pin_pct"] is None:
-        not_run.append("could not parse port or pin annotation coverage from SAIF report")
-    else:
-        if metrics["annotated_objects"] == 0 or metrics["annotated_ports"] == 0:
-            failures.append("zero objects annotated by read_saif (check SAIF_INSTANCE hierarchy path)")
-        if args.min_port_pct > 0:
-            if metrics["port_pct"] is None:
-                if args.min_pin_pct is None:
-                    not_run.append("port annotation coverage missing from SAIF report (pass --min-port-pct 0 with --min-pin-pct for pin-only reports)")
-            elif metrics["port_pct"] < args.min_port_pct:
-                failures.append(f"port annotation coverage {metrics['port_pct']:.2f}% < {args.min_port_pct:.2f}%")
-        if args.min_pin_pct is not None:
-            if metrics["pin_pct"] is None:
-                not_run.append("pin/net annotation coverage missing for --min-pin-pct")
-            elif metrics["pin_pct"] < args.min_pin_pct:
-                failures.append(f"pin/net annotation coverage {metrics['pin_pct']:.2f}% < {args.min_pin_pct:.2f}%")
+    thresholds = {"port": args.min_port_pct, "pin": args.min_pin_pct, "net": args.min_net_pct}
+    if all(metrics[k + "_pct"] is None for k in thresholds):
+        not_run.append("could not parse annotation coverage from SAIF report")
+    for kind, minimum in thresholds.items():
+        pct = metrics[kind + "_pct"]
+        if pct == 0:
+            failures.append(f"zero {kind} annotation coverage (check SAIF_INSTANCE hierarchy path)")
+        elif minimum is not None and minimum > 0:
+            if pct is None:
+                not_run.append(f"missing {kind} coverage for --min-{kind}-pct")
+            elif pct < minimum:
+                failures.append(f"{kind} annotation coverage {pct:g}% < {minimum:g}%")
 
     if args.compare_json:
         cmp_path = Path(args.compare_json).expanduser()
@@ -765,7 +795,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vcs = sub.add_parser("vcs", help="Audit VCS simulation log (never trusts rc=0 alone)")
     p_vcs.add_argument("--log", required=True, help="VCS simulation log path")
     p_vcs.add_argument("--pass-pattern", default=DEFAULT_VCS_PASS_PATTERN, help="required terminal pass regex")
-    p_vcs.add_argument("--case", help="required workload/case substring")
+    p_vcs.add_argument("--case", help="workload name on the PASS line or in the active Running/START record")
     p_vcs.add_argument("--saif", help="expected SAIF/VCD file that must be non-empty and fresh")
     p_vcs.add_argument("--exit-code", type=int, help="process exit code recorded by runner")
     p_vcs.add_argument("--json", action="store_true")
@@ -774,7 +804,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_saif.add_argument("--report", required=True, help="DC read_saif or report_saif output")
     p_saif.add_argument("--power-report", help="DC report_power output")
     p_saif.add_argument("--min-port-pct", type=float, default=95.0, help="minimum port annotation % (0 to skip)")
-    p_saif.add_argument("--min-pin-pct", type=float, help="minimum pin/net annotation %")
+    p_saif.add_argument("--min-pin-pct", type=float, help="minimum direct pin annotation %")
+    p_saif.add_argument("--min-net-pct", type=float, help="minimum direct net annotation %")
     p_saif.add_argument("--case", help="workload/case label for comparability tuple")
     p_saif.add_argument("--instance", help="SAIF DUT instance path for comparability tuple")
     p_saif.add_argument("--window", help="capture window label for comparability tuple")

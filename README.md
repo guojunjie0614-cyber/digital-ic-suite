@@ -2,29 +2,25 @@
 
 [中文文档](README_zh.md)
 
-A focused **pure digital IC front-end engineering skill** for AI coding agents
-(Codex, Claude Code, Antigravity, Cursor). Built around machine-verifiable gates
-rather than long style essays: **anti-mediocrity macro-architecture DSE ->
-slice-by-slice RTL & independent verification -> <=1s local hardware ledger ->
-offline commercial DC/VCS-SAIF/LEC auditing**.
+Use the existing project flow to write synthesizable RTL and check the behavior that
+changed. Start with the smallest relevant self-checking target. Add structural analysis,
+formal or commercial EDA only when the task calls for it. See [SKILL.md](SKILL.md)
+for the decision criteria. Project-required checks still apply.
 
 ## What It Covers (Pure Front-End Scope)
 
 - **Macro-Architecture DSE ([`references/system-architecture.md`](references/system-architecture.md))**:
-  Quantify the textbook baseline first in a minimal analytical model to expose the
-  dominant physical bottleneck(s) (memory movement, wide-shallow SRAM periphery,
-  redundant work), apply orthogonal architectural levers, compare structurally distinct
-  feasible candidates on the same cost model, and red-team hidden mux/control overhead
-  and bit-exact accuracy before RTL.
+  For new architectures and major redesigns, compare throughput, memory bandwidth,
+  area and energy under the same constraints. Check feasibility and numeric accuracy
+  before committing to an implementation.
 - **Microarchitecture, RTL, Verification, Formal & Basic CDC ([`references/rtl-and-verification.md`](references/rtl-and-verification.md))**:
-  Explicit Change Contracts, shortest 2-transaction cycle tables when cycle semantics
-  change, boundary-driven partitioning + OOC early elaboration, SSOT small generators,
-  fail-first spec golden checkers (Python/Cocotb or existing SV), ZipCPU formal with
-  trigger-precondition `cover`, and verified cross-tool SV rules.
-- **Local Hardware Eyes (`rtl_check/scripts/pre_synth_check.py`)**:
+  Keep state ownership, widths, latency and memory ports explicit. Test the affected
+  cases against an independent reference. Use cycle tables to clarify ambiguous timing
+  and focused formal checks for unresolved control risks.
+- **Optional structural analysis (`rtl_check/scripts/pre_synth_check.py`)**:
   - `--static-only` (raw source scan): blocks cross-tool SV traps (impure continuous-assignment
     functions per IEEE 1800 §10.3, RTL inline `logic x = expr`, `casex`/`full_case`).
-  - Default elaboration mode (accepts `-f rtl.f` or direct source file(s), no budget YAML required):
+  - Full diagnostic mode (accepts `-f rtl.f` or direct source file(s), no budget YAML required):
     Verilator/iverilog lint + Yosys elaboration with **default hard-fail** on combinational loops
     (SCC), Yosys check problems (conflicting drivers, internal undriven nets), undriven outputs,
     unwaived latches, and missing sub-reports (`NOT_RUN`, never `0`), plus a **per-instance
@@ -41,22 +37,44 @@ offline commercial DC/VCS-SAIF/LEC auditing**.
 
 ## Quick Start
 
-### 1. Run Local Fast Static Guard & Structural Hardware Ledger
+### 1. Start with a self-checking RTL simulation
+
+From the repo root, check back-to-back requests, carry, stall recovery and drain.
+This example needs only Verilator and its build dependencies.
 
 ```bash
-# Fast source-only static guard on every RTL edit
+(
+  set -eu
+  cd examples/tiny_alu_pipe
+  build=$(mktemp -d "${TMPDIR:-/tmp}/alu.XXXXXXXX")
+  verilator --binary --timing --assert --top-module tb_alu -f rtl.f tb_alu.sv --Mdir "$build"
+  "$build/Vtb_alu"
+)
+```
+
+Look for `PASS: aligned addends`. Proceed to [commercial acceptance](references/commercial-eda.md) only for requested synthesis or power results.
+
+### 2. Optional diagnostics for a specific RTL question
+
+```bash
+# For a suspected source-level portability issue
 python3 -B rtl_check/scripts/pre_synth_check.py \
   --static-only --top tiny_alu_pipe -f examples/tiny_alu_pipe/rtl.f \
   --out-dir /tmp/tiny_alu_static
 
-# Full lint + Yosys elaboration + hardware ledger (with or without --budget)
+# For a structural audit or resource budget, run this command on its own
 python3 -B rtl_check/scripts/pre_synth_check.py \
   --top tiny_alu_pipe -f examples/tiny_alu_pipe/rtl.f \
   --budget examples/tiny_alu_pipe/qor_budget.yaml \
   --out-dir /tmp/tiny_alu_check
 ```
 
-### 2. Audit Commercial Front-End Logs Offline
+### 3. Audit Commercial Front-End Logs Offline
+
+Use inline DC checks when they enforce the required setup before optimization.
+Use validated native GLS-SAIF for energy. The power template now defaults to mapped
+activity. Set `POWER_ACTIVITY=rtl` for RTL-SAIF inputs. See [commercial EDA](references/commercial-eda.md)
+for separate preflight, activity capture and diagnostics.
 
 ```bash
 # Synopsys DC (preflight or full compile)
@@ -69,7 +87,8 @@ python3 -B eda_runner/scripts/audit_eda.py vcs \
 
 # SAIF annotation coverage, energy-per-op, and A/B comparability
 python3 -B eda_runner/scripts/audit_eda.py saif \
-  --report reports_power/report_saif.rpt --power-report reports_power/power.rpt \
+  --report reports_power/report_saif_CASE0.rpt --power-report reports_power/power_CASE0.rpt \
+  --min-port-pct 100 --min-pin-pct 100 --min-net-pct 100 \
   --case CASE0 --instance tb/dut --window full --cycles 100000 --period-ns 10.0
 
 # Formality LEC
@@ -77,7 +96,7 @@ python3 -B eda_runner/scripts/audit_eda.py lec \
   --log reports/lec_status.rpt --allow-blackbox "SRAM_*"
 ```
 
-### 3. On-Demand Remote EDA Server Binding (Optional)
+### 4. On-Demand Remote EDA Server Binding (Optional)
 
 Server credentials and paths live strictly outside the repo under
 `~/.config/digital-ic-suite/tools.yaml` (or `tools.d/*.yaml`, mode `0600`):
@@ -114,8 +133,8 @@ digital-ic-suite/
 │   └── eda_job.sh                     # Atomic remote job init/sync/run/fetch
 ├── templates/
 │   ├── prim_cells.sv                  # Verified 2-slot skid buf, 1-bit CDC sync, SRAM wrap
-│   ├── syn_dc.tcl                     # Two-stage DC preflight + compile_ultra template
-│   ├── power_saif_dc.tcl              # Dual-flow RTL-SAIF / VCD->SAIF power template
+│   ├── syn_dc.tcl                     # DC with inline checks and optional preflight
+│   ├── power_saif_dc.tcl              # Mapped GLS-SAIF and RTL activity reader
 │   ├── lec_fm.tcl                     # Formality RTL-vs-netlist LEC template
 │   └── eda_tools.example.yaml         # Example externalized EDA config
 ├── examples/tiny_alu_pipe/            # CI-verified runnable example + budget reference

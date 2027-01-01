@@ -25,6 +25,65 @@ def run_audit(*args: str) -> tuple[int, dict]:
 
 
 class AuditEdaReplayTests(unittest.TestCase):
+    def test_dc_unquoted_timing_and_echoed_tcl_are_not_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "pre.log"
+            args = ("dc", "--log", str(log), "--preflight-only")
+            log.write_text('  puts stderr "ERROR: unresolved references during link"\n'
+                           'Information: Checking unconstrained_endpoints...\nDC PREFLIGHT COMPLETE\n')
+            self.assertEqual(run_audit(*args)[0], 0)
+            log.write_text(log.read_text() + "Warning: Unable to resolve reference 'ram'. (LINK-5)\n")
+            self.assertEqual(run_audit(*args)[0], 1)
+
+    def test_vcs_case_needs_its_own_completion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "sim.log"
+            args = ("vcs", "--log", str(log), "--case", "ecg train")
+            for text in ("PASS gscd W8A8\nSTART ecg train\n",
+                         "Running ecg train\nPASS gscd W8A8\n",
+                         "PASS ecg training\n",
+                         "Warning-[VICSE] initreg configuration ignored\nPASS ecg train\n"):
+                with self.subTest(text=text):
+                    log.write_text(text)
+                    self.assertEqual(run_audit(*args)[0], 1)
+            log.write_text("PASS gscd W8A8\nPASS full_top trace=ecg train mismatches=0\n")
+            self.assertEqual(run_audit(*args)[0], 0)
+
+    def test_pin_coverage_cannot_come_from_nets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rpt = Path(tmp) / "saif.rpt"
+            args = ("saif", "--report", str(rpt), "--min-pin-pct", "99")
+            for rows in ("Nets 100/100 (100%)\nPins 10/100 (10%)",
+                         "Pins 10/100 (10%)\nNets 100/100 (100%)",
+                         "Net coverage: 100%\nPin coverage: 10%",
+                         "Annotated 100 out of 100 nets (100%)\nAnnotated 10 out of 100 pins (10%)"):
+                with self.subTest(rows=rows):
+                    rpt.write_text("Ports 5/5 (100%)\n" + rows + "\n")
+                    rc, data = run_audit(*args)
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(data["metrics"]["pin_pct"], 10)
+                    self.assertEqual(data["metrics"]["net_pct"], 100)
+            rpt.write_text("Ports 5/5 (100%)\nNets 100/100 (100%)\n")
+            self.assertEqual(run_audit(*args)[1]["status"], "not_run")
+
+    def test_dc_saif_table_uses_direct_counts_and_top_power(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rpt = Path(tmp) / "saif.rpt"
+            power = Path(tmp) / "power.rpt"
+            rpt.write_text("Nets 100(100.00%) 0(0.00%) 0(0.00%) 100\n"
+                           "Ports 5(100.00%) 0(0.00%) 0(0.00%) 5\n"
+                           "Pins 99999(100.00%) 0(0.00%) 1(0.00%) 100000\n")
+            power.write_text("Dynamic Power Units = 1uW\nLeakage Power Units = 1nW\n"
+                             "Hierarchy  Power Power Power Power %\n-------\n"
+                             "chip 100 890 1e4 1000 100.0\n  child (sub) 1 1 0 2 0.2\n")
+            args = ("saif", "--report", str(rpt), "--power-report", str(power),
+                    "--min-port-pct", "100", "--min-net-pct", "100")
+            self.assertEqual(run_audit(*args, "--min-pin-pct", "100")[0], 1)
+            rc, data = run_audit(*args, "--min-pin-pct", "99")
+            self.assertEqual(rc, 0, data)
+            self.assertAlmostEqual(data["metrics"]["pin_pct"], 99.999)
+            self.assertAlmostEqual(data["metrics"]["power_mw"], 1)
+
     def test_dc_timing_requires_evidence_and_counts_real_violations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -60,6 +119,13 @@ class AuditEdaReplayTests(unittest.TestCase):
             self.assertEqual(result["metrics"]["violating_paths"], 3)
             qor.write_text("Critical Path Slack: 0.01\nNo. of Violating Paths: 1\n")
             self.assertEqual(run_audit(*args)[0], 1)
+            qor.write_text("Design WNS: 0.00 TNS: 0.00 Number of Violating Paths: 0\n"
+                           "Design (Hold) WNS: 0.16 TNS: 1.2 Number of Violating Paths: 8\n")
+            rc, result = run_audit(*args)
+            self.assertEqual(rc, 1)
+            self.assertEqual(result["metrics"]["violating_paths"], 0)
+            self.assertEqual(result["metrics"]["hold_violating_paths"], 8)
+            self.assertTrue(any("hold timing" in x for x in result["failures"]))
             qor.write_text("Critical Path Slack: 0.01\n")
             self.assertEqual(run_audit(*args)[0], 0)
             latches.write_text("Latch Name\n---\ntop/latch_q\n")

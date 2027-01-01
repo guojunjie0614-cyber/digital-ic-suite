@@ -1,7 +1,7 @@
 # Front-End Microarchitecture, RTL, Verification, Formal & Basic CDC
 
-Read the relevant section on demand before non-trivial front-end design, RTL audits,
-refactoring, or verification. Keep changes minimal, direct, and backed by machine-checked evidence.
+Use only the sections relevant to the change. The examples below are alternatives.
+The project specification determines the required timing, arithmetic and reset behavior.
 
 ---
 
@@ -32,11 +32,10 @@ and pair it with the matching proof:
 - **Algorithmic / numeric approximation** (e.g., lower bit-width quantization, pruning):
   lock a fixed business/statistical test suite on the bit-exact golden model first.
 
-### 1.2 Shortest Cycle-Accurate Timing Table (Only When Cycle Semantics Change)
-Write a minimal two-transaction (`T0`, `T1`) `posedge clk`-aligned ASCII table whenever
-you modify handshakes, latency, shared SRAM/operator ports, read-return ownership,
-post-reset first beat, or stall recovery. Mark: accept edge, return edge, conflict winner,
-and held signals during stall. Skip timing tables for pure combinational or sign-bit fixes.
+### 1.2 Timing across transactions
+When ownership or latency is ambiguous, trace two overlapping transactions through
+acceptance, arbitration, stall and return. An existing waveform, assertion or scoreboard
+can establish the sequence. Write a cycle table if it clarifies a decision or is requested.
 
 ### 1.3 Partition by Verifiable Hardware Boundaries (Not Arbitrary Line Counts)
 - Split along clean ownership and observation points: SRAM wrappers, arbiters,
@@ -44,9 +43,9 @@ and held signals during stall. Skip timing tables for pure combinational or sign
   to satisfy an arbitrary line-count quota.
 - Keep top-level modules clean; system-level arbitration or mode interlocks may live at
   the top when they have a single clear owner and targeted regression coverage.
-- Run local/OOC elaboration (`pre_synth_check.py`) on the riskiest sub-block early to
-  inspect FF/reset-FF counts, operators, and logical memories; then verify constant
-  propagation, cross-boundary paths, and true PPA at the parent level.
+- For uncertain RAM inference, resource sharing or mux growth, inspect the smallest
+  affected block. Check the parent when integration can change the result. Use mapped
+  reports for claims about actual macro binding, timing, area or power.
 
 ### 1.4 Single-Source-of-Truth Small Generators
 For repetitive CSRs, LUTs, constant coefficients, or identical multi-bank wrappers
@@ -62,7 +61,7 @@ parallel filelist if the repository already maintains an official one.
 - **Explicit format & growth**: specify width `W`, signedness (`S`/`U`), integer/fraction
   bits. Exact `W_a x W_b` product is `W_a + W_b` bits; summing `N` terms needs
   `ceil(log2(N))` guard bits before rounding.
-- **Rounding vs. saturation order**: always **round first** at extended guard width,
+- **Rounding vs. saturation order**: when the spec calls for round-then-saturate, round at extended guard width,
   then **saturate** to target rails (`[-2^(W-1), 2^(W-1)-1]` signed; `[0, 2^W-1]`
   unsigned). Beware two's-complement `>>>` floors toward `-inf` (`-1 >>> 1 == -1`);
   explicitly test negative half-LSB ties (`-0.5`, `-1.5`) against an integer reference.
@@ -86,7 +85,7 @@ sim/synth view difference explicitly isolated (assertions, behavioral vs. foundr
    and `for` loop indices. Base enums on `logic`.
 3. **No RTL inline initialization (`logic x = expr;`)**: time-0 procedural init is ignored
    by DC/Genus and diverges from pre-sim. Separate `logic x;` from `assign x = expr;`.
-   Caught in <=1s by `pre_synth_check.py --static-only`.
+   Screened by `pre_synth_check.py --static-only`.
 4. **Pure functions only in continuous assignments**: per IEEE 1800 §10.3, `assign`/`wire`
    is sensitive only to lexical RHS arguments, NOT module-scope state read inside a helper
    `function`. Verilator inlines and passes; VCS/Xcelium silently deadlock on mode changes.
@@ -110,7 +109,7 @@ sim/synth view difference explicitly isolated (assertions, behavioral vs. foundr
      `AWVALID`/`WVALID` arrival) provided there is no circular dependency or combinational
      loop, and `BVALID` asserts only after both `AW` and `WLAST` are accepted. Test
      independent `AW`-first, `W`-first, and same-cycle arrivals explicitly.
-   - CSR `W1C`: hardware set beats simultaneous software write-1-clear on the same cycle.
+   - CSR `W1C`: implement the specified priority for simultaneous hardware set and software clear.
 8. **Minimal commenting rule (zero bureaucracy)**:
    - Do **not** waste lines on 10-field headers or trailing comments restating signal names.
    - Comment **only hardware constraints the code itself cannot express**: arbitration
@@ -119,32 +118,27 @@ sim/synth view difference explicitly isolated (assertions, behavioral vs. foundr
 
 ---
 
-## 4. Independent Verification, Fail-First & Lightweight Formal
+## 4. Focused verification
 
-### 4.1 Spec Golden Model, Independent Checks & Fail-First Sanity
-- **Spec-derived expected values**: reuse the bit-exact specification golden model from
-  DSE/architecture to generate RTL expected outputs (independent of the RTL's bit-sliced
-  or shift-add implementation — never copy RTL internals into the testbench). To prevent
-  common-mode bugs in the golden model itself, cross-check high-risk rounding, saturation,
-  or approximation rules using closed-form math, hand-computed directed vectors, or a
-  second implementation.
-- **Choose the right TB carrier**: use Python/Cocotb for new fixed-point engines,
-  randomized backpressure, and complex transaction scoreboards; reuse existing SV
-  testbenches, short directed vectors, or VCS 4-state/native-SAIF harnesses when the
-  project already has them. Track in-order transactions via TB queues (or existing IDs
-  for out-of-order); do not pollute RTL with test-only tag signals.
-- **Prove every new checker fails red first**: for bug fixes, reproduce the red failure
-  on the broken commit first. For new modules or PPA checkers, feed one deliberate bad
-  response (duplicate beat, missing beat, wrong rounding tie) to confirm the checker
-  flags the first mismatch before connecting the real RTL.
-- **Mandatory stress scenarios**: back-to-back traffic at the design's promised minimum II,
-  sudden downstream stall & drain recovery, 1RW read/write contention, consecutive
-  back-to-back requests *without* intervening reset, and arithmetic extrema / negative half-LSB ties.
-- Keep temporary simulator build outputs under `${TMPDIR:-/tmp}` so repos stay clean.
+### 4.1 Use the existing test environment
+- Reuse the existing SV, Python or Cocotb testbench. Derive expected values from the
+  spec or an independent reference. Do not copy the changed RTL expression into the oracle.
+- Use existing transaction IDs or testbench queues. For a new scoreboard with a risk of
+  accepting missing or duplicated responses, inject one such error to check detection.
+- Select cases that distinguish the new behavior from the failure. For example, test
+  simultaneous read/write on a shared port or negative ties for a rounding change.
+  Run broader regressions for shared changes that affect several consumers or modes.
+- If a project simulation already compiles the affected top, inspect its diagnostics and
+  result. Add separate lint or elaboration only for a remaining question, such as an
+  unsupported construct, suspected latch or a different synthesis-only branch.
+
+If a Verilator build fails because Make rejects spaces in the build path, use an
+isolated build directory whose physical path contains no spaces. Keep the original
+filelist and include paths intact.
 
 ### 4.2 Targeted Formal Verification (ZipCPU Discipline)
-Use `sby` (with `z3` / `btormc`) or `yosys-smtbmc` on high-risk control logic (FIFOs,
-arbiters, skid buffers, handshake/stall FSMs):
+When requested, required by the project, or needed for an unresolved control invariant,
+use `sby` or `yosys-smtbmc` on the relevant FIFO, arbiter or controller.
 - Put `assume` **strictly on external environment inputs**; put `assert` on internal
   invariants and DUT outputs. Guard `$past(...)` with `f_past_valid`.
 - Size BMC depth from reset to the shortest path that triggers the risk.
@@ -172,9 +166,19 @@ arbiters, skid buffers, handshake/stall FSMs):
 
 ---
 
-## 6. Local Hardware Eyes (`pre_synth_check.py` & Budgets)
+## 6. Optional structural diagnostics
 
-- **Fast edit check (raw source scan without macro/ifdef expansion; writes `static_summary.json` without overwriting full baselines)**:
+Select one tool for the missing evidence. The full command includes static guards,
+lint by default, flattening, technology mapping and path analysis. It can cost much
+more than a source scan. Start with a block and its dependencies. Reserve full-top
+analysis for a full-top question, required budget or explicit request. Do not launch
+it alongside DC just to collect a second structural report.
+
+A parser incompatibility is a tool limitation. Use a supported project frontend for
+the required check and disclose any missing coverage. Treat a real conflicting driver,
+loop or latch as a design finding. An interrupted run cannot establish a clean result.
+
+- **Source-level portability check (raw source scan without macro/ifdef expansion; writes `static_summary.json` without overwriting full baselines)**:
   ```bash
   python3 -B "<suite>/rtl_check/scripts/pre_synth_check.py" \
     --static-only --top <top> -f rtl.f --out-dir "${TMPDIR:-/tmp}/rtl_check/<top>"
