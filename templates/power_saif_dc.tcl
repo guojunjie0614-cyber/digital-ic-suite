@@ -111,7 +111,7 @@ if {$ACTIVITY eq "rtl"} {
   }
 }
 redirect -tee $RPT_DIR/report_saif_${POWER_CASE}.rpt {
-  report_saif
+  report_saif -hierarchy
 }
 redirect -tee $RPT_DIR/power_${POWER_CASE}.rpt {
   report_power -hierarchy -nosplit

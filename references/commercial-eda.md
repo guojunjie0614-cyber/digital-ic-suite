@@ -106,7 +106,9 @@ python3 -B "$a" saif --activity activity.saif --clock clk_i --instance tb_dot4/d
   --power-report reports_power/power_dense.rpt --json
 ```
 
-The offline SAIF report alone can establish coverage. Energy also needs the raw
+Use `report_saif -hierarchy` for energy. A bare `report_saif` only covers the
+current hierarchy level, even when it reports 100%. The offline SAIF report alone
+can establish coverage for the reported scope. Energy also needs the raw
 backward file, matched power log, report and timing inputs. The runner records
 the activity SHA-256 during the window scan so offline copies can be matched.
 DC echoes coverage and power reports to its log for cross-case checks.

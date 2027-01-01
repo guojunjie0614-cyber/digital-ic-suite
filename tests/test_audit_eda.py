@@ -337,7 +337,9 @@ class AuditEdaReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rpt, pwr, log, raw = (root / name for name in ("report", "power", "power.log", "dut.saif"))
-            rpt.write_text("Ports 4/4 (100%)\nPins 5/5 (100%)\nNets 6/6 (100%)\n")
+            header = "Report : saif\n        -hierarchy\n"
+            counts = "Ports 4/4 (100%)\nPins 5/5 (100%)\nNets 6/6 (100%)\n"
+            rpt.write_text(header + counts)
             pwr.write_text("Total Power = 18.7 uW\n")
             marker = "POWER_INPUT case=alu mode=gls instance=tb/dut file=dut.saif\nPOWER_DONE alu (gls)\n"
             log.write_text(marker)
@@ -359,7 +361,13 @@ class AuditEdaReplayTests(unittest.TestCase):
             self.assertEqual(result["metrics"]["clock_tc"], 12)
             self.assertAlmostEqual(result["metrics"]["energy_pj"], 1.122)
             self.assertAlmostEqual(result["metrics"]["energy_per_op_pj"], .561)
-            log.write_text(marker + "Report : power\n" + pwr.read_text() + "Report : saif\n" + rpt.read_text())
+            rpt.write_text("Report : saif\n" + counts)
+            rc, top_only = run_audit(*args)
+            self.assertEqual(rc, 2)
+            self.assertIsNone(top_only["metrics"]["energy_pj"])
+            self.assertFalse(top_only["metrics"]["hierarchical"])
+            rpt.write_text(header + counts)
+            log.write_text(marker + "Report : power\n" + pwr.read_text() + rpt.read_text())
             self.assertEqual(run_audit(*args)[0], 0)
             pwr.write_text("Total Power = 8 uW\n")
             self.assertEqual(run_audit(*args)[0], 1)
@@ -371,10 +379,10 @@ class AuditEdaReplayTests(unittest.TestCase):
                            f"ACTIVITY_SHA256 {digest}\n")
             self.assertEqual(run_audit(*args)[0], 0)
             log.write_text(marker)
-            rpt.write_text("Ports 95/100 (95%)\nPins 5/5 (100%)\nNets 6/6 (100%)\n")
+            rpt.write_text(header + "Ports 95/100 (95%)\nPins 5/5 (100%)\nNets 6/6 (100%)\n")
             self.assertEqual(run_audit(*args)[0], 1)
             self.assertEqual(run_audit(*args, "--min-port-pct", "95")[0], 0)
-            rpt.write_text("Ports 4/4 (100%)\nPins 5/5 (100%)\nNets 6/6 (100%)\n")
+            rpt.write_text(header + counts)
             for bad in (valid.replace("TC 12", "TC 11", 1), valid.replace("TX 0", "TX 1", 1),
                         valid.replace("T1 3000", "T1 2999", 1), valid.replace("10 ps", "1 ns"),
                         valid.replace("dut", "other"), valid.replace("(clk", "(clk_en", 1),
@@ -402,7 +410,8 @@ class AuditEdaReplayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             saif_base = root / "saif_base.rpt"
-            saif_base.write_text("Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 1000 / 2000 (50.00%)\n"
+            header = "Report : saif\n        -hierarchy\n"
+            saif_base.write_text(header + "Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 1000 / 2000 (50.00%)\n"
                                  "Nets 100/100 (100%)\n")
             raw, log = root / "trace.saif", root / "power.log"
             raw.write_text('(SAIFILE (DIRECTION "backward")(TIMESCALE 1 ns)(DURATION 1000000)'
@@ -455,7 +464,7 @@ class AuditEdaReplayTests(unittest.TestCase):
 
             # Missing pin coverage on one side during A/B comparison MUST return INCOMPARABLE.
             saif_ports_only = root / "saif_ports_only.rpt"
-            saif_ports_only.write_text("Primary Inputs: 20 / 20 (100.00%)\n")
+            saif_ports_only.write_text(header + "Primary Inputs: 20 / 20 (100.00%)\n")
             rc_miss_pin, data_mp = run_audit(
                 "saif", *capture, "--report", str(saif_ports_only), "--power-report", str(pwr_base),
                 "--case", "WK1", "--instance", "tb/dut", "--window", "full",
@@ -467,7 +476,7 @@ class AuditEdaReplayTests(unittest.TestCase):
 
             # Mismatched coverage (8% vs 50%) must return INCOMPARABLE (rc=2).
             saif_low = root / "saif_low.rpt"
-            saif_low.write_text("Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 160 / 2000 (8.00%)\n"
+            saif_low.write_text(header + "Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 160 / 2000 (8.00%)\n"
                                 "Nets 100/100 (100%)\n")
             rc_inc, data_inc = run_audit(
                 "saif", *capture, "--report", str(saif_low), "--power-report", str(pwr_base),

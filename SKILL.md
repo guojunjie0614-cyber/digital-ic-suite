@@ -83,5 +83,6 @@ license capacity. Report actual throttling and stage times.
 Stop after synthesis for area or timing. For energy, use native VCS GLS-SAIF from
 the mapped DUT, with online memory counters where needed. Match the DDC and models.
 Check completed work, raw SAIF duration and clock transitions, direct port/pin/net
-coverage, power units and DC diagnostics. Keep RTL estimates separate. No automatic
+coverage across the DUT (`report_saif -hierarchy`), power units and DC diagnostics.
+Keep RTL estimates separate. No automatic
 VCD fallback. Limit explicit diagnostic waveforms to the affected scope and interval.

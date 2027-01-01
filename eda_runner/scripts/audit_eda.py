@@ -784,6 +784,7 @@ def audit_saif(args: argparse.Namespace, *, checked_window: dict | None = None,
             not_run.append(f"power report missing or empty: {power_path}")
 
     metrics = _extract_saif_metrics(saif_text, power_text)
+    metrics["hierarchical"] = bool(re.search(r"^[ \t]*-hierarchy\b", saif_text, re.M))
     designs = {m[1] for body in (power_text, saif_text) if body
                if (m := re.search(r"^Design\s*:\s*(\S+)", body, re.M))}
     if len(designs) > 1:
@@ -811,6 +812,8 @@ def audit_saif(args: argparse.Namespace, *, checked_window: dict | None = None,
     metrics["energy_per_op_pj"] = None
     energy = any(v is not None for v in (args.activity, args.cycles, args.operations, args.clock))
     if energy:
+        if not metrics["hierarchical"]:
+            not_run.append("energy requires report_saif -hierarchy covering the entire mapped DUT")
         missing = [k.replace("_", "-") for k in ("activity", "clock", "instance", "window", "case",
                                                    "cycles", "period_ns", "power_log", "power_report")
                    if getattr(args, k) in (None, "")]
@@ -926,6 +929,8 @@ def audit_saif(args: argparse.Namespace, *, checked_window: dict | None = None,
                     incomparable.append(f"tuple mismatch on {field}: {base_t.get(field)!r} vs {cur_t.get(field)!r}")
             if energy and (base_m.get("duration_ns") is None or base_m.get("energy_pj") is None):
                 incomparable.append("baseline lacks a checked SAIF window or window energy")
+            if energy and not base_m.get("hierarchical"):
+                incomparable.append("baseline lacks full-hierarchy annotation evidence")
             if energy and not (cur_t["corner"] or cur_t["operating_conditions"]):
                 incomparable.append("energy comparison requires operating conditions or --corner")
             for field in ("case", "instance", "window", "period_ns"):
