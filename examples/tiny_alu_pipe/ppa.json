@@ -1,0 +1,17 @@
+{
+  "top": "tiny_alu_pipe",
+  "rtl": "rtl.f",
+  "tb": "tb_alu",
+  "tb_sources": ["tb_alu.sv"],
+  "instance": "tb_alu/dut",
+  "clock": "clk_i",
+  "period_ns": 10,
+  "dc": {
+    "DC_UNCERTAINTY": 0.05,
+    "DC_OUT_LOAD": 0.005,
+    "DC_GATE_CLOCK": 0,
+    "DC_ASYNC_RESET_PORTS": "rst_ni"
+  },
+  "gate_flags": ["+notimingchecks"],
+  "cases": [{"name": "alu", "window": "after_reset", "cycles": 6, "operations": 2}]
+}

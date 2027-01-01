@@ -6,22 +6,27 @@ module tb_alu;
   tiny_alu_pipe dut (.*);
   initial clk_i = 0;
   initial forever #5 clk_i = ~clk_i;
-  // Define GLS_SAIF only for VCS with the mapped DUT. Leave reset out of the window.
+  int unsigned cycles, retired;
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      cycles <= 0;
+      retired <= 0;
+    end else begin
+      cycles <= cycles + 1;
+      if (out_valid_o && out_ready_i) retired <= retired + 1;
+    end
+  end
+
 `ifdef GLS_SAIF
-  string saif_file;
+  `include "native_saif.svh"
+  `NATIVE_SAIF(tb_alu.dut)
 `endif
   initial begin
-`ifdef GLS_SAIF
-    if (!$value$plusargs("SAIF_OUT=%s", saif_file)) $fatal(1, "Missing +SAIF_OUT");
-    $set_gate_level_monitoring("on");
-    $set_toggle_region(tb_alu.dut);
-`endif
     rst_ni = 0; in_valid_i = 0; out_ready_i = 0;
     @(negedge clk_i);
-`ifdef GLS_SAIF
-    // Keep both boundaries between clock transitions for six complete periods.
     #1;
-    $toggle_start;
+`ifdef GLS_SAIF
+    capture_start();
 `endif
     rst_ni = 1; in_valid_i = 1; a_i = 2; b_i = 3; c_i = 7;
     @(posedge clk_i); if (in_ready_o !== 1'b1 || out_valid_o !== 1'b0) $fatal(1, "first input");
@@ -33,13 +38,13 @@ module tb_alu;
     @(posedge clk_i); if (out_valid_o !== 1'b1 || y_o !== 17'd13) $fatal(1, "first result");
     @(posedge clk_i); if (out_valid_o !== 1'b1 || y_o !== 17'd66049) $fatal(1, "second result");
     @(posedge clk_i); if (out_valid_o !== 1'b0) $fatal(1, "extra result");
-`ifdef GLS_SAIF
     @(negedge clk_i);
     #1;
-    $toggle_stop;
-    $toggle_report(saif_file, 1.0e-12, "tb_alu.dut");
+`ifdef GLS_SAIF
+    capture_stop();
 `endif
-    $display("PASS: aligned addends");
+    if (cycles != 6 || retired != 2) $fatal(1, "work count");
+    $display("PASS: aligned addends case=alu cycles=%0d operations=%0d", cycles, retired);
     $finish;
   end
 endmodule

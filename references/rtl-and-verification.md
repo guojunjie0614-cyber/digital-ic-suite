@@ -1,205 +1,117 @@
-# Front-End Microarchitecture, RTL, Verification, Formal & Basic CDC
+# RTL design and focused verification
 
-Use only the sections relevant to the change. The examples below are alternatives.
-The project specification determines the required timing, arithmetic and reset behavior.
+Choose the sections that address the change. Use the project's interface, numerical
+format, timing and reset specifications.
 
----
+## Make the behavior observable
 
-## 0. Six Hardware First-Principles Checks (Write & Audit RTL)
+| Allowed change | Check |
+| --- | --- |
+| Bit-exact implementation | Compare values at the interface, including overflow, ties and maximum magnitude. Exhaust small domains where practical. |
+| Scheduling, latency or backpressure | Compare ordered transactions through fill, stall, recovery and drain. Check exact cycles only when specified. |
+| Precision, pruning or approximation | Define the permitted error and workload before changing the datapath. Use an independent reference. |
+| Storage, interconnect or integration | Check peak concurrent requests, address boundaries, latency, ownership, collision rules and the consuming parent. |
 
-Apply these both when designing new RTL and when auditing existing code for inefficiency:
+Trace two overlapping requests if ownership is unclear. Partition at state owners,
+memory interfaces or independent arithmetic stages. Keep generated tables and CSRs
+derived from their authoritative inputs. Comment intent such as priority, scaling,
+timing assumptions and why stale data is safe while invalid.
 
-- **Reset**: Ask which states must be observable right after reset; `valid`-qualified datapath flops usually stay reset-free so synthesis can infer clock gating.
-- **Storage**: Count how many independent addresses are read/written per cycle before picking array shape or macros; whole-array sync/async clear loops can explode write ports or dissolve memories into flip-flops.
-- **Operators**: Derive true value ranges and minimum bit-widths first before instantiating general multipliers, dividers, or wide barrel shifters.
-- **Mux & Sharing**: Dynamic indexing into wide register arrays builds large mux trees; time-sharing an operator also pays input-mux and arbitration overhead.
-- **Timing & Control**: After pipelining the datapath, inspect backward combinational chains and fanout on `ready`, `enable`, and `reset`.
-- **Power & Dataflow**: Compare designs by bits moved, memory accesses, and wasted operations per useful result — never by raw FF count alone.
+## Design patterns to reuse
 
----
+- [Two-stage unsigned multiply-add](../examples/tiny_alu_pipe/tiny_alu_pipe.sv)
+  delays the addend alongside the product. [Its test](../examples/tiny_alu_pipe/tb_alu.sv)
+  changes the addend on adjacent beats and stalls the consumer.
+- [Signed four-lane products and reduction](../templates/dot4_mac_pipe.sv)
+  accumulate four signed 8 × 8 products in 18 bits. The maximum sum is +65536.
+  In general, start from operand ranges. A full product fits in the sum of operand
+  widths and `ceil(log2(N))` extra bits suffice for N equal-width terms.
+- [Fixed-point conversion](../templates/fixed_rne_sat.sv) rounds at extended width
+  before clamping. An arithmetic right shift of a negative signed value rounds down.
+  For ties-to-even, increment the floor when the discarded fraction exceeds half or
+  equals half with an odd floor. Check +0.5, −0.5, −1.5, both rails and a carry into saturation.
+- [The dot-product engine](../examples/dot4_accel/README.md) aligns a synchronous
+  1RW weight read with input capture, stalls all live stages together and compares
+  enable policies with identical work. Verify enables against mapped ICG counts,
+  timing and energy. Additional gating can add fanout, muxes or enable logic.
+- [Primitives](../templates/prim_cells.sv) include a two-entry registered skid buffer,
+  reset and level synchronizers, an ICG model and a portable one-cycle 1RW store.
+  A register array can synthesize to flops and muxes. A physical SRAM requires a
+  project wrapper or mapping flow, matching model and library, verified pin polarity
+  and depth, and explicit post-link counts. Check write masks, sleep, wake latency
+  and read-during-write behavior. Bank or widen the store if the required accesses
+  cannot share one port. Avoid resetting every word unless the specification requires it.
 
-## 1. Change Contract, Cycle Semantics & Partitioning
+## SystemVerilog choices
 
-### 1.1 Lock the Change Contract First
-Before refactoring or optimizing an existing block, classify what is allowed to change
-and pair it with the matching proof:
-- **Bit-exact structural replacement** (e.g., general multiplier -> MCM shift-add):
-  prove bit-exact equality (exhaustive check on small input domains; Formality LEC
-  compares *current* golden RTL against *current* synthesized netlist).
-- **Cycle-reordered schedule** (e.g., pipeline retiming, folded replay scheduler):
-  verify transaction-level output alignment plus explicit latency/throughput assertions;
-  do not accidentally freeze incidental cycle counts unless required by spec.
-- **Algorithmic / numeric approximation** (e.g., lower bit-width quantization, pruning):
-  lock a fixed business/statistical test suite on the bit-exact golden model first.
+- Use nonblocking assignments for clocked state and blocking assignments for
+  combinational calculations. Keep temporaries local and assign them before use.
+  Fully define combinational outputs on every path. A self-assignment can infer storage.
+- Choose explicit widths and four-state types for hardware where X matters. Extend
+  each operand to the intended signedness and width before arithmetic. Cast part
+  selects, concatenations and mixed signed/unsigned comparisons deliberately.
+  Assert legal addresses for non-power-of-two depth. Implement hardware handling of
+  out-of-range inputs only where the interface defines it.
+- A module variable declaration `logic q = expr;` initializes once. A net declaration
+  `wire y = expr;` drives continuously. Check the target's power-up support and reset
+  externally visible state. Reset-free, valid-qualified data is safe when consumers
+  cannot observe it before the first write, including through control logic.
+- Pass a helper's changing dependencies as arguments. When a mode is read implicitly
+  inside a continuous driver, change only that mode in a test on the target simulator.
+  A lexical warning alone cannot predict a tool failure.
+- Use exact `case` or explicit masks with the specified priority. `casex` masks X/Z in
+  the selector. Use `unique` only for mutually exclusive choices. Handle illegal
+  encodings explicitly and check the intended invariant. Avoid synthesis-only
+  assumptions such as `full_case` that contradict simulation.
 
-### 1.2 Timing across transactions
-When ownership or latency is ambiguous, trace two overlapping transactions through
-acceptance, arbitration, stall and return. An existing waveform, assertion or scoreboard
-can establish the sequence. Write a cycle table if it clarifies a decision or is requested.
+## Flow control, AXI and resets
 
-### 1.3 Partition by Verifiable Hardware Boundaries (Not Arbitrary Line Counts)
-- Split along clean ownership and observation points: SRAM wrappers, arbiters,
-  fixed-point cores, CDC wrappers. Never shatter tightly coupled scheduling state just
-  to satisfy an arbitrary line-count quota.
-- Keep top-level modules clean; system-level arbitration or mode interlocks may live at
-  the top when they have a single clear owner and targeted regression coverage.
-- For uncertain RAM inference, resource sharing or mux growth, inspect the smallest
-  affected block. Check the parent when integration can change the result. Use mapped
-  reports for claims about actual macro binding, timing, area or power.
+A conventional ready/valid source keeps valid and payload stable under backpressure.
+Define cancellation and flush semantics. Check accepted beats, stalls, sidebands and
+duplicate or missing responses. Break long combinational ready chains when necessary.
 
-### 1.4 Single-Source-of-Truth Small Generators
-For repetitive CSRs, LUTs, constant coefficients, or identical multi-bank wrappers
-derived from authoritative data, prefer a deterministic small Python generator over
-hand-copying hundreds of SV lines. Always verify generated output with an independent
-check (e.g., direct multiplication checking generated MCM). Do not create a second
-parallel filelist if the repository already maintains an official one.
+For AXI, follow [Arm IHI 0022H, A3.1, A3.3 and B1.1](https://developer.arm.com/-/media/Arm%20Developer%20Community/PDF/IHI0022H_amba_axi_protocol_spec.pdf?hash=6325311012DDADF238C35A6C0FD734E520754F82&la=en&revision=71bd7c57-2ed7-487b-bc3e-68c4ab56fa5f).
+A sender cannot wait for READY to assert VALID. A receiver may wait for an incoming
+VALID before raising READY. Register that decision or buffer the request so interface
+inputs never drive interface outputs through a combinational path. Accept address and
+data independently. Exercise AW-first, W-first and simultaneous arrivals. AXI4 write
+response requires both the address transfer and the final data transfer with WLAST.
+AXI4-Lite has one data beat and no WLAST signal. Wait for both transfers before BVALID.
+For CSR W1C, implement the specified priority between hardware set and software clear.
 
----
+- For a stable single-bit level, register the source where possible and size the
+  synchronizer for the target clock and reliability requirement. Check the destination
+  sampling interval, setup and hold margins, and possible clock stops.
+- A toggle crossing can lose two events between observations. Bound event spacing
+  and align resets, or use a handshake or asynchronous FIFO. A multi-bit word needs
+  a coherent transfer. Hold bundled data through acknowledgment, or use a verified
+  async FIFO with appropriate Gray-pointer skew constraints.
+- Use the specified sync or async reset policy. For asynchronous assertion, coordinate
+  deassertion per domain and check recovery/removal, clock gating and reconvergence.
+  A blanket false path from a reset port can hide release violations. Keep synchronous
+  resets timed. Use characterized ICG cells or inference for generated clocks.
 
-## 2. Fixed-Point Numerics & Physical SRAM Wrappers
+## Escalate only for missing evidence
 
-- **Explicit format & growth**: specify width `W`, signedness (`S`/`U`), integer/fraction
-  bits. Exact `W_a x W_b` product is `W_a + W_b` bits; summing `N` terms needs
-  `ceil(log2(N))` guard bits before rounding.
-- **Rounding vs. saturation order**: when the spec calls for round-then-saturate, round at extended guard width,
-  then **saturate** to target rails (`[-2^(W-1), 2^(W-1)-1]` signed; `[0, 2^W-1]`
-  unsigned). Beware two's-complement `>>>` floors toward `-inf` (`-1 >>> 1 == -1`);
-  explicitly test negative half-LSB ties (`-0.5`, `-1.5`) against an integer reference.
-- **Physical SRAM wrapper boundary**: isolate every multi-Kb array behind a clean
-  wrapper (`*_wrap.sv` / `templates/prim_cells.sv:prim_sram_1rw_wrap`). Simulation uses
-  behavioral 1-cycle latency + legal address assertion; DC binds the compiled Foundry `.db`;
-  Formality black-boxes the wrapper identically on both sides. Never fake dual-port
-  access on a 1RW macro in RTL; resolve bandwidth via banking, wide-word fetch, or 1R1W.
+Use the existing self-checking test first. An independent scoreboard should reject
+a deliberately corrupted response. Run four-state simulation where initialization,
+X propagation or models affect the decision.
 
----
+For an unresolved control invariant, constrain the actual environment, guard the
+first `$past` sample and cover the triggering sequence. Choose bounded depth to include
+reset, trigger and response. A bounded check establishes only its explored horizon.
+Report an unreachable trigger, timeout or inconclusive proof.
 
-## 3. Cross-Tool SystemVerilog Traps & Minimal Commenting
+The optional [source scan](../rtl_check/scripts/pre_synth_check.py) is lexical and
+can see inactive branches. Review a finding against the real build. For a concrete
+structural question, inspect the affected block with the same entry without
+`--static-only` and, when needed, a [budget](../examples/tiny_alu_pipe/qor_budget.yaml).
 
-Goal: **same design intent across Verilator, VCS, Xcelium, Yosys, and DC**, with any
-sim/synth view difference explicitly isolated (assertions, behavioral vs. foundry SRAM).
+```bash
+python3 -B "$SUITE/rtl_check/scripts/pre_synth_check.py" --static-only \
+  --top "$TOP" -f rtl.f --out-dir "$RUN/static"
+```
 
-1. **Sequential vs. combinational discipline**: `always_ff` uses `<=` only; `always_comb`
-   uses `=` only with top-of-block defaults, full `default:` on `case`, and zero
-   self-assignments (`a = a;`). Never drive a variable from two `always` blocks (VCS `ICPD`).
-2. **4-state `logic` on hardware paths**: reserve `int` / `int unsigned` for parameters
-   and `for` loop indices. Base enums on `logic`.
-3. **No RTL inline initialization (`logic x = expr;`)**: time-0 procedural init is ignored
-   by DC/Genus and diverges from pre-sim. Separate `logic x;` from `assign x = expr;`.
-   Screened by `pre_synth_check.py --static-only`.
-4. **Pure functions only in continuous assignments**: per IEEE 1800 §10.3, `assign`/`wire`
-   is sensitive only to lexical RHS arguments, NOT module-scope state read inside a helper
-   `function`. Verilator inlines and passes; VCS/Xcelium silently deadlock on mode changes.
-   Pass every dynamic dependency explicitly. Caught by `--static-only` for direct calls;
-   add targeted mode-flip regression for macro-hidden calls.
-5. **No `casex`, no `full_case` / `parallel_case` pragmas**: use `unique case (...)`
-   or `unique case (...) inside` with `default:`. Caught by `--static-only`.
-6. **Bit-width, signedness & dynamic indexing**:
-   - Explicit widths in `{...}` concatenations; explicit carry/sign extension (`{1'b0, a}`).
-   - Never mix `signed` and `unsigned` in one expression (`$signed({1'b0, u_val})`).
-   - For non-power-of-2 arrays, prove/assert legal index range (`addr < DEPTH`); only
-     synthesize bounds clamping (`idx < DEPTH ? arr[idx] : '0`) when out-of-bounds access
-     has defined hardware semantics (otherwise clamping adds muxes and masks address bugs).
-7. **Handshakes, AXI & CSR `W1C`**:
-   - Single-channel `valid/ready`: `valid` never depends combinatorially on `ready`; once
-     asserted under `ready == 0`, `valid` and payload stay stable until `valid && ready`.
-     Use the 2-slot zero-bubble `prim_skid_buf` (`templates/prim_cells.sv`) to cut long
-     forward/backward comb paths.
-   - AXI4 / AXI-Lite (Arm Spec A3.3): a manager `VALID` must never wait on `READY`;
-     a subordinate `AWREADY` / `WREADY` *may* depend on `VALID` (including cross-channel
-     `AWVALID`/`WVALID` arrival) provided there is no circular dependency or combinational
-     loop, and `BVALID` asserts only after both `AW` and `WLAST` are accepted. Test
-     independent `AW`-first, `W`-first, and same-cycle arrivals explicitly.
-   - CSR `W1C`: implement the specified priority for simultaneous hardware set and software clear.
-8. **Minimal commenting rule (zero bureaucracy)**:
-   - Do **not** waste lines on 10-field headers or trailing comments restating signal names.
-   - Comment **only hardware constraints the code itself cannot express**: arbitration
-     priority, rounding/truncation math, CDC domain assumptions, SRAM RW collision rules,
-     and why a datapath flop is intentionally reset-free (`valid`-qualified).
-
----
-
-## 4. Focused verification
-
-### 4.1 Use the existing test environment
-- Reuse the existing SV, Python or Cocotb testbench. Derive expected values from the
-  spec or an independent reference. Do not copy the changed RTL expression into the oracle.
-- Use existing transaction IDs or testbench queues. For a new scoreboard with a risk of
-  accepting missing or duplicated responses, inject one such error to check detection.
-- Select cases that distinguish the new behavior from the failure. For example, test
-  simultaneous read/write on a shared port or negative ties for a rounding change.
-  Run broader regressions for shared changes that affect several consumers or modes.
-- If a project simulation already compiles the affected top, inspect its diagnostics and
-  result. Add separate lint or elaboration only for a remaining question, such as an
-  unsupported construct, suspected latch or a different synthesis-only branch.
-
-If a Verilator build fails because Make rejects spaces in the build path, use an
-isolated build directory whose physical path contains no spaces. Keep the original
-filelist and include paths intact.
-
-### 4.2 Targeted Formal Verification (ZipCPU Discipline)
-When requested, required by the project, or needed for an unresolved control invariant,
-use `sby` or `yosys-smtbmc` on the relevant FIFO, arbiter or controller.
-- Put `assume` **strictly on external environment inputs**; put `assert` on internal
-  invariants and DUT outputs. Guard `$past(...)` with `f_past_valid`.
-- Size BMC depth from reset to the shortest path that triggers the risk.
-- **Mandatory precondition `cover`**: write `cover` for the *triggering precondition* of
-  each high-risk property (e.g., buffer full + stalled + draining while new input arrives),
-  not merely reaching an idle state — this catches vacuous proofs from over-constrained
-  `assume` or stuck resets.
-- Run `prove` (k-induction) only when a long-horizon invariant truly matters; if induction
-  times out or fails to converge, report its actual status honestly (`INCONCLUSIVE`/`NOT_RUN`).
-
----
-
-## 5. Basic Front-End CDC / RDC Hygiene
-
-- **Single-bit level**: register in source clock domain (never feed comb logic into a
-  synchronizer), cross via `prim_flop_2sync` (`templates/prim_cells.sv`), and guarantee
-  source pulse holds >= 2 destination clock periods.
-- **Single-bit pulse**: toggle-synchronizer (toggle flop in src -> `prim_flop_2sync` ->
-  edge detect in dst) or closed-loop req/ack handshake when source clock can be faster.
-- **Multi-bit data / buses**: never sync parallel bits independently; use an async
-  Gray-code FIFO (power-of-2 depth, 1-bit pointer change per beat) or mux-hold handshake
-  (hold payload stable until ack returns).
-- **Resets**: async-assert, sync-deassert per clock domain (`prim_rst_sync`); never gate
-  async reset pins with combinational logic; keep software clears synchronous.
-
----
-
-## 6. Optional structural diagnostics
-
-Select one tool for the missing evidence. The full command includes static guards,
-lint by default, flattening, technology mapping and path analysis. It can cost much
-more than a source scan. Start with a block and its dependencies. Reserve full-top
-analysis for a full-top question, required budget or explicit request. Do not launch
-it alongside DC just to collect a second structural report.
-
-A parser incompatibility is a tool limitation. Use a supported project frontend for
-the required check and disclose any missing coverage. Treat a real conflicting driver,
-loop or latch as a design finding. An interrupted run cannot establish a clean result.
-
-- **Source-level portability check (raw source scan without macro/ifdef expansion; writes `static_summary.json` without overwriting full baselines)**:
-  ```bash
-  python3 -B "<suite>/rtl_check/scripts/pre_synth_check.py" \
-    --static-only --top <top> -f rtl.f --out-dir "${TMPDIR:-/tmp}/rtl_check/<top>"
-  ```
-- **Full structural elaboration + hardware ledger (accepts `-f rtl.f` or direct source file(s), no budget YAML required)**:
-  ```bash
-  python3 -B "<suite>/rtl_check/scripts/pre_synth_check.py" \
-    --top <top> -f rtl.f --out-dir "${TMPDIR:-/tmp}/rtl_check/<top>" \
-    [--budget examples/tiny_alu_pipe/qor_budget.yaml] [--allow-latch "*prim_icg*"]
-  # Or audit standalone file(s) directly:
-  python3 -B "<suite>/rtl_check/scripts/pre_synth_check.py" \
-    --top <top> src/foo.sv --out-dir "${TMPDIR:-/tmp}/rtl_check/<top>"
-  ```
-  - Automatically **fails** (even without `--budget`) on combinational loops (`comb_loops > 0`),
-    Yosys `check` problems (conflicting drivers, constant conflicts, internal undriven nets),
-    undriven top outputs, unwaived latches, or missing reports (`NOT_RUN`, never `0`).
-  - Prints a **per-instance hardware ledger** (`FF (Reset)`, `Latch`, `MemBits`, `Mul`,
-    `Shift`, `MuxBits`) plus **logical memory geometry/ports (`R/W`)**, **black boxes**,
-    **widest multiplier/mux hotspots**, **non-clk/rst fanout**, and prioritized high-risk
-    warnings (e.g., `Replacing memory ... with list of registers`, `WIDTHTRUNC`).
-  - Failed runs never overwrite `last_good_summary.json`, so auto-baseline trends stay valid.
-  - Note: Yosys `storage` rules validate *logical* `$mem` inference only; actual Foundry
-    SRAM macro binding is verified by `audit_eda.py dc --expect-macro`.
-  - Format reference: [`examples/tiny_alu_pipe/qor_budget.yaml`](../examples/tiny_alu_pipe/qor_budget.yaml).
+Check the reported driver, loop, latch, fanout, memory geometry or mux cost. A
+frontend incompatibility leaves that evidence unavailable. Use the supported flow
+for the project. Yosys logical memory counts cannot establish physical memory binding.

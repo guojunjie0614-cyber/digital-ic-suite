@@ -607,7 +607,7 @@ class RtlCheckIntegrationTests(unittest.TestCase):
             self.run_sim(tb, "PASS: aligned addends", ROOT / "examples/tiny_alu_pipe/tiny_alu_pipe.sv")
 
     def test_pre_synth_check_blocks_impure_continuous_assign_function(self) -> None:
-        """Verilator accepts impure functions in wire/assign, but VCS/Xcelium deadlock."""
+        """Flag a continuous driver with a hidden, changing function input."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rtl = root / "sched.sv"

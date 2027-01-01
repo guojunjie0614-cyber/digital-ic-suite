@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import hashlib
 import json
+import math
 import re
 import sys
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -37,20 +40,18 @@ DC_CHECK_TIMING_RAN_RE = re.compile(
 DC_WNS_SLACK_RE = re.compile(r"Critical Path Slack\s*:\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
 DC_VIOL_PATHS_RE = re.compile(r"(?:Number|No\.) of Violating Paths\s*:\s*(\d+)", re.IGNORECASE)
 DC_DESIGN_WNS_RE = re.compile(r"Design\s+WNS\s*:\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE)
-DC_TOTAL_AREA_RE = re.compile(r"Total cell area\s*:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
+DC_TOTAL_AREA_RE = re.compile(r"^[ \t]*(?:Total )?Cell Area\s*:\s*(\d+(?:\.\d+)?)", re.I | re.M)
 DC_MACRO_AREA_RE = re.compile(r"Macro/Black Box area\s*:\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 DC_ICG_PCT_RE = re.compile(r"Percent of Gated registers\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*%", re.IGNORECASE)
-DC_ICG_GATED_RE = re.compile(r"Number of Gated registers\s*:\s*(\d+)", re.IGNORECASE)
-DC_ICG_ELEM_RE = re.compile(r"Number of Clock gating elements\s*:\s*(\d+)", re.IGNORECASE)
+DC_ICG_GATED_RE = re.compile(r"Number of Gated registers\s*[:|]\s*(\d+)(?:\s*\(([\d.]+)%\))?", re.I)
+DC_ICG_ELEM_RE = re.compile(r"Number of Clock gating elements\s*[:|]\s*(\d+)", re.I)
 DC_CHECK_TIMING_COUNT_RE = re.compile(
     r"There (?:are|is)\s+(\d+)\s+(register/latch pins? with no clock|endpoints? which (?:are|is) not constrained|"
     r"unconstrained endpoints?|combinational loops?)",
     re.IGNORECASE,
 )
-DC_DRV_RAN_RE = re.compile(
-    r"No violations found|report_constraint|\bmax_transition\b|\bmax_capacitance\b|\bmax_fanout\b|\(VIOLATED\)|\(MET\)",
-    re.IGNORECASE,
-)
+DC_NO_VIOLATIONS_RE = re.compile(r"no violations found|no violated constraints|no violators found", re.I)
+DC_VIOLATED_RE = re.compile(r"\(VIOLATED(?:\s*:[^)]*)?\)", re.I)
 DC_LATCH_COUNT_RE = re.compile(r"Number of level-sensitive(?: registers| latches)?\s*:\s*(\d+)", re.I)
 DC_LATCH_HEADER_RE = re.compile(
     r"^(?:#|[-=*\s]+$|(?:Report|Design|Version|Date|Library)\s*:|(?:(?:Warning|Information):\s*)?No objects matched\b|"
@@ -66,6 +67,7 @@ MACRO_SPEC_RE = re.compile(r"^(.+?)(>=|<=|=)(\d+)$")
 DEFAULT_VCS_PASS_PATTERN = r"(?m)^\s*(?:\[[^\]]+\]\s*)?(?:(?:TEST|SIM(?:ULATION)?|CASE\s+\S+)\s+)?PASS(?:ED)?(?:\b|[:!\s])"
 VCS_FATAL_PATTERNS = (
     ("initreg", re.compile(r"Warning-\[VICSE\]")),
+    ("mismatches", re.compile(r"\bmismatches\s*[:=]\s*[1-9]\d*\b", re.I)),
     ("fatal", re.compile(r"\$fatal\b|\bFatal\s*[-:]|\bUVM_FATAL\s*:\s*[1-9]\d*", re.IGNORECASE)),
     ("error", re.compile(r"^[ \t]*Error-\[|\bError\s*:|\bUVM_ERROR\b(?![ \t]*:[ \t]*0+[ \t]*$)", re.I | re.M)),
     ("assert", re.compile(r"\bASSERT(?:ION)?\s+FAILED\b|Assertion\s+\S+\s+failed", re.IGNORECASE)),
@@ -185,6 +187,47 @@ def _parse_dc_references(text: str) -> list[dict]:
     return rows
 
 
+def dc_resources(text: str) -> dict:
+    """Separate requested cap, explicit DC throttling and optimization ceiling."""
+    asks = re.findall(r"^DC_REQUESTED_CORES (\d+)\s*$", text, re.M)
+    limits = re.findall(r"requested (\d+) cores?\..*?use (\d+) cores?\. \(UIO-231\)", text, re.I)
+    maxima = re.findall(r"maximum of (\d+) cores?\. \(OPT-1500\)", text, re.I)
+    return {"requested_cores": int(asks[-1]) if asks else int(limits[-1][0]) if limits else None,
+            "uio_231_count": text.count("(UIO-231)"),
+            "reduced_to_cores": int(limits[-1][1]) if limits else None,
+            "optimization_max_cores": max(map(int, maxima), default=None)}
+
+
+def constraint_counts(text: str, *, minimize_leakage: bool = False) -> dict:
+    """Classify report_constraint rows by section, including rounded-to-zero violations."""
+    counts = {"drv": 0, "setup": 0, "hold": 0, "power": 0, "other": 0}
+    section = "other"
+    name = ""
+    for row in text.splitlines():
+        label = re.match(r"^\s*((?:min|max)_\w+(?:/\w+)?|recovery|removal|clock_gating_\w+)\b", row, re.I)
+        if label:
+            name = label[1].lower()
+            if name in {"max_transition", "max_capacitance", "max_fanout"}:
+                section = "drv"
+            elif name in {"max_delay/setup", "max_delay"}:
+                section = "setup"
+            elif name in {"min_delay/hold", "min_delay"}:
+                section = "hold"
+            elif name in {"max_leakage_power", "max_dynamic_power", "max_total_power"}:
+                section = "power"
+            else:
+                section = "other"
+        if DC_VIOLATED_RE.search(row):
+            # With no project power budget compile_ultra still minimizes leakage
+            # against zero. Report that optimization goal apart from real limits.
+            if (minimize_leakage and name == "max_leakage_power"
+                    and re.search(r"(?:^|\s)0(?:\.0+)?\s+\S+\s+\S+\s+\(VIOLATED", row)):
+                counts["leakage_objective"] = counts.get("leakage_objective", 0) + 1
+            else:
+                counts[section] += 1
+    return counts
+
+
 def audit_dc(args: argparse.Namespace) -> dict:
     log_path = Path(args.log).expanduser() if args.log else None
     rpt_dir = Path(args.reports_dir).expanduser() if args.reports_dir else None
@@ -246,10 +289,25 @@ def audit_dc(args: argparse.Namespace) -> dict:
     ):
         failures.append("unresolved reference detected in DC log")
 
+    phase = "pre" if args.preflight_only else "post"
+    stage_reports = "\n".join(read_rpt(r) or "" for r in (
+        f"check_design_{phase}.rpt", f"check_timing_{phase}.rpt",
+        "references_pre.rpt" if args.preflight_only else "references.rpt"))
+    if DC_ERROR_RE.search(stage_reports) or re.search(r"\(LINT-(?:58|59)\)", stage_reports):
+        failures.append(f"DC {phase} checks reported errors or unresolved references")
+    if not args.preflight_only and "(TIM-134)" in (read_rpt("check_timing_pre.rpt") or ""):
+        warnings.append("TIM-134 in pre-compile timing checks, inspect the mapped fanout")
     code_counts: dict[str, int] = {}
-    for code in DC_CODE_RE.findall(log_text):
+    for code in DC_CODE_RE.findall(log_text + "\n" + stage_reports):
         code_counts[code] = code_counts.get(code, 0) + 1
+    for code in ("OPT-301", "UCN-4", "TIM-164"):
+        if count := log_text.count(f"({code})"):
+            warnings.append(f"{code} ({count}x), see DC log")
+    warnings.extend(line for line in log_text.splitlines() if line.startswith("NOT_RUN:"))
     metrics["codes"] = code_counts
+    metrics["resources"] = dc_resources(log_text)
+    if metrics["resources"]["uio_231_count"]:
+        warnings.append("UIO-231: DC reduced the requested core limit under host load")
 
     for pwr_code in ("PWR-191", "PWR-132"):
         if code_counts.get(pwr_code, 0) > 0:
@@ -363,6 +421,9 @@ def audit_dc(args: argparse.Namespace) -> dict:
         if m := DC_VIOL_PATHS_RE.search(line):
             (design if in_design or re.search(r"\bDesign\b", line, re.I) else groups).append(int(m[1]))
             in_design = False
+    group_hold = [int(x) for x in re.findall(r"No\. of Hold Violations\s*:\s*(\d+)", qor_text, re.I)]
+    if group_hold:
+        hold.append(sum(group_hold))
     if hold:
         metrics["hold_violating_paths"] = max(hold)
         if max(hold):
@@ -384,37 +445,47 @@ def audit_dc(args: argparse.Namespace) -> dict:
         metrics["total_cell_area"] = float(m.group(1))
     if m := DC_MACRO_AREA_RE.search(qor_text):
         metrics["macro_area"] = float(m.group(1))
+    if m := re.search(r"Overall Compile Wall Clock Time\s*:\s*([\d.]+)", qor_text):
+        metrics["compile_wall_s"] = float(m[1])
+    if m := re.search(r"^DC_COMPILE_ELAPSED_SECONDS (\d+)$", log_text, re.M):
+        metrics["compile_command_s"] = int(m[1])
 
-    constraints_path = (rpt_dir / "constraints.rpt") if rpt_dir else None
-    if constraints_path and constraints_path.is_file():
-        c_text = constraints_path.read_text(errors="replace")
-        if not c_text.strip():
-            not_run.append("constraints.rpt is empty (no DRV check evidence)")
-        else:
-            drv_lines = [ln.strip() for ln in c_text.splitlines() if "(VIOLATED)" in ln]
-            metrics["drv_violations"] = len(drv_lines)
-            if drv_lines and not args.allow_drv:
-                failures.append(f"constraint/DRV violations detected ({len(drv_lines)}): {drv_lines[0][:140]}")
-    elif DC_DRV_RAN_RE.search(log_text):
-        drv_lines = [ln.strip() for ln in log_text.splitlines() if "(VIOLATED)" in ln]
-        metrics["drv_violations"] = len(drv_lines)
-        if drv_lines and not args.allow_drv:
-            failures.append(f"constraint/DRV violations detected ({len(drv_lines)}): {drv_lines[0][:140]}")
-    else:
+    c_text = read_rpt("constraints.rpt") if rpt_dir else log_text
+    minimize = ("DC_BUILTIN_CONSTRAINTS no_power_budget" in log_text.splitlines()
+                and re.search(r"Beginning Leakage Power Optimization\s+\(max_leakage_power 0(?:\.0+)?\)", log_text)
+                and not re.search(r"^\s*set_max_leakage_power\b", log_text, re.M))
+    violations = constraint_counts(c_text or "", minimize_leakage=bool(minimize))
+    if not any(violations.values()) and not DC_NO_VIOLATIONS_RE.search(c_text or ""):
         not_run.append("missing post-compile DRV/constraint check evidence (constraints.rpt or report_constraint)")
+    else:
+        metrics["constraint_violations"] = violations
+        metrics["drv_violations"] = violations["drv"]
+        for kind, number in violations.items():
+            if kind == "leakage_objective":
+                warnings.append("DC default leakage minimization target 0 was not met (no project power budget)")
+                continue
+            if not number or (kind == "drv" and args.allow_drv):
+                continue
+            if kind == "hold" and metrics.get("hold_violating_paths"):
+                continue
+            if kind == "setup" and metrics["violating_paths"]:
+                continue  # Accounted for above using the requested slack tolerance.
+            failures.append(f"report_constraint {kind} violations: {number}")
 
     cg_text = read_rpt("clock_gating.rpt") or log_text
     if m := DC_ICG_ELEM_RE.search(cg_text):
         metrics["icg_elements"] = int(m.group(1))
     if m := DC_ICG_GATED_RE.search(cg_text):
         metrics["icg_gated_registers"] = int(m.group(1))
+        if m.group(2):
+            metrics["icg_gated_pct"] = float(m.group(2))
     if m := DC_ICG_PCT_RE.search(cg_text):
         metrics["icg_gated_pct"] = float(m.group(1))
 
     if args.expect_icg:
-        if metrics["icg_gated_registers"] is None and metrics["icg_elements"] is None:
-            not_run.append("--expect-icg requested but no clock_gating report evidence found")
-        elif (metrics["icg_gated_registers"] or 0) == 0 and (metrics["icg_elements"] or 0) == 0:
+        if metrics["icg_gated_registers"] is None or metrics["icg_elements"] is None:
+            not_run.append("--expect-icg needs counts for clock-gating elements and gated registers")
+        elif metrics["icg_gated_registers"] == 0 or metrics["icg_elements"] == 0:
             failures.append("--expect-icg failed: zero clock-gating elements/gated registers found")
 
     latches_path = (rpt_dir / "latches.rpt") if rpt_dir else None
@@ -490,6 +561,16 @@ def audit_vcs(args: argparse.Namespace) -> dict:
         if not case_matched:
             failures.append(f"no completion for requested VCS case {args.case!r}")
 
+    work = None
+    if args.cycles is not None or args.operations is not None:
+        records = re.findall(r"^PASS\b[^\n]*\bcase=(\S+) cycles=(\d+) operations=(\d+)\s*$", text, re.M)
+        if not args.case or not args.cycles or not args.operations:
+            failures.append("work validation requires a case, cycles and completed operations")
+        elif records != [(args.case, str(args.cycles), str(args.operations))]:
+            failures.append(f"expected exactly one PASS case={args.case} cycles={args.cycles} "
+                            f"operations={args.operations}, got {records}")
+        else:
+            work = {"case": args.case, "cycles": args.cycles, "operations": args.operations}
     saif_fresh: bool | None = None
     if args.saif:
         saif_path = Path(args.saif).expanduser()
@@ -512,10 +593,103 @@ def audit_vcs(args: argparse.Namespace) -> dict:
         "metrics": {
             "pass_token_found": pass_found,
             "case_matched": case_matched,
+            "work": work,
             "saif_fresh": saif_fresh,
             "fatal_matches": matched_fatals,
         },
     }
+
+
+def _structural_lines(stream, clock: str, digest):
+    # Skip only complete, ordinary VCS data records. Handle compact, unusual or
+    # chunk-boundary records via the general structural parser below.
+    data = re.compile(
+        r'^[ \t]+\((?!' + re.escape(clock) + r'\s)[^\s()"]+\s+'
+        r'\(T0 \d+\) \(T1 \d+\) \(TX \d+\)\s+\(TC \d+\) \(IG \d+\)\s+\)[ \t]*\n', re.M)
+    while chunk := stream.readlines(512 * 1024):
+        raw = b"".join(chunk)
+        digest.update(raw)
+        yield from data.sub("", raw.decode(errors="replace")).splitlines()
+
+
+def read_saif_window(path: Path, instance: str, clock: str, cycles: int, period_ns: float) -> dict:
+    """Read a native backward SAIF using memory proportional to hierarchy depth.
+
+    Select a direct net/port of the exact DUT. An identically named clock under
+    a parent, child or sibling must never stand in for the reference clock.
+    """
+    if cycles <= 0 or not math.isfinite(period_ns) or period_ns <= 0:
+        raise ValueError("cycles and period_ns must be positive and finite")
+    scope = instance.strip("/").split("/")
+    fields = {}
+    stack = []
+    tokens = re.compile(r'"(?:\\.|[^"\\])*"|[()]|(?:\\.|[^()\s\\])+')
+    comment = False
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for line in _structural_lines(stream, clock, digest):
+            while comment or "/*" in line:
+                if not comment:
+                    prefix, _, line = line.partition("/*")
+                    comment = True
+                else:
+                    prefix = ""
+                _, end, tail = line.partition("*/")
+                line = prefix + " " + tail
+                comment = not end
+                if comment:
+                    break
+            for word in tokens.findall(line):
+                if word == "(":
+                    stack.append([])
+                elif not stack:
+                    raise ValueError("unexpected text outside SAIFILE")
+                elif word != ")":
+                    stack[-1].append(word.strip('"'))
+                else:
+                    node = stack.pop()
+                    if not node:
+                        raise ValueError("empty SAIF group")
+                    name = node[0]
+                    if not stack:
+                        if name != "SAIFILE":
+                            raise ValueError("expected SAIFILE root")
+                    elif len(stack) == 1 and name in ("TIMESCALE", "DURATION", "DIRECTION"):
+                        if name in fields:
+                            raise ValueError(f"duplicate SAIF {name}")
+                        fields[name] = "".join(node[1:])
+                    elif (name in ("T0", "T1", "TX", "TZ", "TC") and len(stack) == len(scope) + 3
+                          and stack[-1] == [clock] and stack[-2] in (["NET"], ["PORT"])
+                          and all(n[0] == "INSTANCE" and n[-1] == s for n, s in zip(stack[1:], scope))):
+                        if len(node) != 2 or name in fields:
+                            raise ValueError(f"ambiguous {instance}/{clock} {name}")
+                        fields[name] = node[1]
+    if stack or comment:
+        raise ValueError("truncated SAIF")
+    if fields.get("DIRECTION", "").lower() != "backward":
+        raise ValueError("expected backward SAIF")
+    scale = re.fullmatch(r"(\d+(?:\.\d+)?)(fs|ps|ns|us|ms|s)", fields.get("TIMESCALE", ""), re.I)
+    if not scale or "DURATION" not in fields:
+        raise ValueError("missing or invalid SAIF TIMESCALE/DURATION")
+    if not all(k in fields for k in ("T0", "T1", "TX", "TC")):
+        raise ValueError(f"missing clock activity at {instance}/{clock}")
+    try:
+        tick = Decimal(scale[1]).scaleb({"fs": -6, "ps": -3, "ns": 0, "us": 3, "ms": 6, "s": 9}[scale[2].lower()])
+        duration, lo, hi, x, z, tc = (Decimal(fields.get(key, "0"))
+                                     for key in ("DURATION", "T0", "T1", "TX", "TZ", "TC"))
+        if not all(v.is_finite() for v in (duration, lo, hi, x, z, tc)):
+            raise ValueError("non-finite SAIF field")
+        expected = Decimal(str(period_ns)) * cycles
+        if duration * tick != expected:
+            raise ValueError(f"SAIF duration {duration * tick} ns != {cycles} cycles × {period_ns} ns")
+        if x or z or lo <= 0 or hi <= 0 or lo + hi != duration:
+            raise ValueError(f"invalid {clock} residency T0={lo} T1={hi} TX={x} TZ={z} DURATION={duration}")
+        if tc != 2 * cycles:
+            raise ValueError(f"{instance}/{clock} TC={tc}, expected {2 * cycles} for {cycles} whole cycles")
+    except InvalidOperation as exc:
+        raise ValueError("invalid numeric SAIF field") from exc
+    return {"activity_sha256": digest.hexdigest(), "duration_ns": float(duration * tick), "clock_tc": int(tc),
+            "clock_t0_ns": float(lo * tick), "clock_t1_ns": float(hi * tick)}
 
 
 def _extract_saif_metrics(saif_text: str, power_text: str | None) -> dict:
@@ -541,19 +715,19 @@ def _extract_saif_metrics(saif_text: str, power_text: str | None) -> dict:
     power_mw: float | None = None
     if power_text:
         if m := POWER_TABLE_TOTAL_RE.search(power_text):
-            power_mw = round(_power_to_mw(float(m.group(7)), m.group(8)), 6)
+            power_mw = _power_to_mw(float(m.group(7)), m.group(8))
         else:
             total_matches = POWER_TOTAL_ONLY_RE.findall(power_text)
             if total_matches:
                 val, unit = total_matches[-1]
-                power_mw = round(_power_to_mw(float(val), unit), 6)
+                power_mw = _power_to_mw(float(val), unit)
             else:
                 dyn_matches = POWER_DYNAMIC_RE.findall(power_text)
                 leak_matches = POWER_LEAKAGE_RE.findall(power_text)
                 if dyn_matches and leak_matches:
                     d_val, d_unit = dyn_matches[-1]
                     l_val, l_unit = leak_matches[-1]
-                    power_mw = round(_power_to_mw(float(d_val), d_unit) + _power_to_mw(float(l_val), l_unit), 6)
+                    power_mw = _power_to_mw(float(d_val), d_unit) + _power_to_mw(float(l_val), l_unit)
 
         # DC report_power -hierarchy gives the unit in the header and puts
         # the top-level total on the first row, followed by child instances.
@@ -585,7 +759,8 @@ def _extract_saif_metrics(saif_text: str, power_text: str | None) -> dict:
     }
 
 
-def audit_saif(args: argparse.Namespace) -> dict:
+def audit_saif(args: argparse.Namespace, *, checked_window: dict | None = None,
+               simulation: dict | None = None) -> dict:
     rpt_path = Path(args.report).expanduser()
     failures: list[str] = []
     not_run: list[str] = []
@@ -609,34 +784,131 @@ def audit_saif(args: argparse.Namespace) -> dict:
             not_run.append(f"power report missing or empty: {power_path}")
 
     metrics = _extract_saif_metrics(saif_text, power_text)
+    designs = {m[1] for body in (power_text, saif_text) if body
+               if (m := re.search(r"^Design\s*:\s*(\S+)", body, re.M))}
+    if len(designs) > 1:
+        failures.append("SAIF and power reports have different design names")
+    if designs:
+        metrics["design"] = sorted(designs)[0]
+    conditions = re.search(r"^Operating Conditions:\s*(\S+)\s+Library:\s*(\S+)", power_text or "", re.M)
     metrics["tuple"] = {
         "case": args.case,
         "instance": args.instance,
         "window": args.window,
         "period_ns": args.period_ns,
         "cycles": args.cycles,
+        "clock": args.clock,
+        "operations": args.operations,
+        "corner": args.corner,
+        "operating_conditions": " ".join(conditions.groups()) if conditions else None,
     }
 
     if args.power_report and power_text is not None and metrics["power_mw"] is None:
         not_run.append("could not parse Total Power (or Dynamic + Leakage pair) from power report")
 
-    if metrics["power_mw"] is not None and args.cycles is not None and args.period_ns is not None:
-        metrics["energy_uj"] = metrics["power_mw"] * args.cycles * args.period_ns * 1e-6
-    else:
-        metrics["energy_uj"] = None
+    metrics["energy_uj"] = None
+    metrics["energy_pj"] = None
+    metrics["energy_per_op_pj"] = None
+    energy = any(v is not None for v in (args.activity, args.cycles, args.operations, args.clock))
+    if energy:
+        missing = [k.replace("_", "-") for k in ("activity", "clock", "instance", "window", "case",
+                                                   "cycles", "period_ns", "power_log", "power_report")
+                   if getattr(args, k) in (None, "")]
+        if missing:
+            not_run.append("energy requires --" + ", --".join(missing))
+        elif checked_window is None:
+            try:
+                checked_window = read_saif_window(Path(args.activity).expanduser(), args.instance, args.clock,
+                                                  args.cycles, args.period_ns)
+            except OSError as exc:
+                not_run.append(f"cannot read activity: {exc}")
+            except ValueError as exc:
+                failures.append(str(exc))
+        if checked_window is not None:
+            metrics.update(checked_window)
+        if args.operations is not None:
+            if args.operations <= 0:
+                failures.append("completed operations must be positive")
+            if not simulation and args.sim_log:
+                simulation = audit_vcs(argparse.Namespace(log=args.sim_log, case=args.case, cycles=args.cycles,
+                                        operations=args.operations, exit_code=None, saif=None,
+                                        pass_pattern=DEFAULT_VCS_PASS_PATTERN))
+            if not simulation:
+                not_run.append("per-operation energy requires measured work from --sim-log")
+            elif simulation["status"] != "pass":
+                (failures if simulation["status"] == "fail" else not_run).extend(simulation["failures"])
+            elif simulation["metrics"].get("work") != {k: metrics["tuple"][k] for k in ("case", "cycles", "operations")}:
+                failures.append("completed work differs from the energy window")
+        if metrics["power_mw"] is not None and (not math.isfinite(metrics["power_mw"]) or metrics["power_mw"] <= 0):
+            failures.append("total power must be positive and finite")
+
+    if args.power_log:
+        log = _read_optional(Path(args.power_log).expanduser())
+        if not log:
+            not_run.append("power log missing or empty")
+        else:
+            if DC_ERROR_RE.search(log):
+                failures.append("DC power log contains errors")
+            # DC redirect -tee preserves the actual reports. A different workload
+            # can have the very same top, clock, duration and annotation counts.
+            for kind, body in (("saif", saif_text), ("power", power_text)):
+                if body and re.search(rf"^Report\s*:\s*{kind}\s*$", log, re.M) and body.strip() not in log:
+                    failures.append(f"{kind} report differs from the report recorded by DC")
+            if codes := re.findall(r"\((PWR-12|PWR-428|LINK-\d+)\)", log):
+                failures.append("blocking DC power diagnostics: " + ", ".join(sorted(set(codes))))
+            if energy and args.activity:
+                binding = re.findall(r"^POWER_INPUT case=(\S+) mode=(\S+) instance=(\S+) file=(.+)$", log, re.M)
+                reads = re.findall(r"^read_saif -input (\S+) -instance_name (\S+)([^\n]*)$", log, re.M)
+                if binding and (len(binding) != 1 or binding[0][:3] != (args.case, "gls", args.instance)):
+                    failures.append("POWER_INPUT does not match the requested case, mode or DUT")
+                if reads and (len(reads) != 1 or reads[0][1] != args.instance or "-auto_map_names" in reads[0][2]):
+                    failures.append("unexpected read_saif scope or RTL name mapping")
+                files = {b[3] for b in binding} | {r[0] for r in reads}
+                hashes = re.findall(r"^ACTIVITY_SHA256 (\S+)$", log, re.M)
+                if not files:
+                    not_run.append("missing POWER_INPUT or read_saif activity binding in the DC log")
+                elif len(files) != 1:
+                    failures.append("conflicting activity paths in DC log")
+                else:
+                    logged = Path(files.pop())
+                    actual = Path(args.activity).expanduser().resolve()
+                    original = (Path(args.power_log).expanduser().parent / logged).resolve()
+                    # Portable copies need the original file name and matching content.
+                    if hashes and hashes != [metrics.get("activity_sha256")]:
+                        failures.append("activity SHA-256 differs from power run")
+                    if original != actual and (not hashes or logged.name != actual.name):
+                        failures.append(f"DC activity file {logged} differs from {actual}")
+            if args.case and f"POWER_DONE {args.case} (gls)" not in log.splitlines():
+                failures.append(f"missing POWER_DONE {args.case} (gls)")
+            metrics["unmatched_saif_names"] = log.count("(SAIF-16)")
+            metrics["activity_diagnostics"] = {code: log.count(f"({code})") for code in
+                                                ("PWR-19", "PWR-421", "PWR-452") if f"({code})" in log}
+            metrics["resources"] = dc_resources(log)
 
     thresholds = {"port": args.min_port_pct, "pin": args.min_pin_pct, "net": args.min_net_pct}
     if all(metrics[k + "_pct"] is None for k in thresholds):
         not_run.append("could not parse annotation coverage from SAIF report")
     for kind, minimum in thresholds.items():
+        if minimum is None:
+            minimum = 100.0 if energy else 95.0 if kind == "port" else None
         pct = metrics[kind + "_pct"]
-        if pct == 0:
+        if minimum is not None and not 0 <= minimum <= 100:
+            failures.append(f"invalid {kind} coverage threshold {minimum}")
+        if pct is not None and not 0 <= pct <= 100:
+            failures.append(f"invalid {kind} annotation coverage {pct}%")
+        elif pct == 0:
             failures.append(f"zero {kind} annotation coverage (check SAIF_INSTANCE hierarchy path)")
-        elif minimum is not None and minimum > 0:
-            if pct is None:
-                not_run.append(f"missing {kind} coverage for --min-{kind}-pct")
-            elif pct < minimum:
-                failures.append(f"{kind} annotation coverage {pct:g}% < {minimum:g}%")
+        elif pct is None and (energy or minimum):
+            (incomparable if args.compare_json else not_run).append(f"missing {kind} annotation coverage")
+        elif minimum is not None and pct is not None and pct < minimum:
+            failures.append(f"{kind} annotation coverage {pct:g}% < {minimum:g}%")
+
+    if energy and not (failures or not_run or incomparable):
+        # mW × ns = pJ. Never infer duration from an unchecked command-line cycle count.
+        metrics["energy_pj"] = metrics["power_mw"] * metrics["duration_ns"]
+        metrics["energy_uj"] = metrics["energy_pj"] * 1e-6
+        if args.operations is not None:
+            metrics["energy_per_op_pj"] = metrics["energy_pj"] / args.operations
 
     if args.compare_json:
         cmp_path = Path(args.compare_json).expanduser()
@@ -649,6 +921,13 @@ def audit_saif(args: argparse.Namespace) -> dict:
             base_m = base.get("metrics") or {}
             base_t = base_m.get("tuple") or {}
             cur_t = metrics["tuple"]
+            for field in ("clock", "operations", "corner", "operating_conditions"):
+                if base_t.get(field) != cur_t.get(field):
+                    incomparable.append(f"tuple mismatch on {field}: {base_t.get(field)!r} vs {cur_t.get(field)!r}")
+            if energy and (base_m.get("duration_ns") is None or base_m.get("energy_pj") is None):
+                incomparable.append("baseline lacks a checked SAIF window or window energy")
+            if energy and not (cur_t["corner"] or cur_t["operating_conditions"]):
+                incomparable.append("energy comparison requires operating conditions or --corner")
             for field in ("case", "instance", "window", "period_ns"):
                 bv, cv = base_t.get(field), cur_t.get(field)
                 if bv is None or cv is None:
@@ -672,6 +951,8 @@ def audit_saif(args: argparse.Namespace) -> dict:
                 )
             b_cyc, c_cyc = base_t.get("cycles"), cur_t.get("cycles")
             if b_cyc != c_cyc:
+                if not cur_t["operations"]:
+                    incomparable.append("changed cycle count requires the same measured completed work")
                 if metrics["energy_uj"] is None or base_m.get("energy_uj") is None:
                     incomparable.append(
                         "workload cycle count changed without comparable energy_uj on both runs (pass --cycles and --period-ns)"
@@ -796,6 +1077,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_vcs.add_argument("--log", required=True, help="VCS simulation log path")
     p_vcs.add_argument("--pass-pattern", default=DEFAULT_VCS_PASS_PATTERN, help="required terminal pass regex")
     p_vcs.add_argument("--case", help="workload name on the PASS line or in the active Running/START record")
+    p_vcs.add_argument("--cycles", type=int, help="expected measured cycles in the PASS record")
+    p_vcs.add_argument("--operations", type=int, help="expected completed operations in the PASS record")
     p_vcs.add_argument("--saif", help="expected SAIF/VCD file that must be non-empty and fresh")
     p_vcs.add_argument("--exit-code", type=int, help="process exit code recorded by runner")
     p_vcs.add_argument("--json", action="store_true")
@@ -803,17 +1086,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_saif = sub.add_parser("saif", help="Audit SAIF annotation coverage and A/B power comparability")
     p_saif.add_argument("--report", required=True, help="DC read_saif or report_saif output")
     p_saif.add_argument("--power-report", help="DC report_power output")
-    p_saif.add_argument("--min-port-pct", type=float, default=95.0, help="minimum port annotation % (0 to skip)")
-    p_saif.add_argument("--min-pin-pct", type=float, help="minimum direct pin annotation %")
-    p_saif.add_argument("--min-net-pct", type=float, help="minimum direct net annotation %")
+    p_saif.add_argument("--min-port-pct", type=float, help="minimum port percentage (energy 100, report only 95)")
+    p_saif.add_argument("--min-pin-pct", type=float, help="minimum direct pin percentage (energy 100)")
+    p_saif.add_argument("--min-net-pct", type=float, help="minimum direct net percentage (energy 100)")
     p_saif.add_argument("--case", help="workload/case label for comparability tuple")
     p_saif.add_argument("--instance", help="SAIF DUT instance path for comparability tuple")
     p_saif.add_argument("--window", help="capture window label for comparability tuple")
     p_saif.add_argument("--cycles", type=int, help="workload cycle count for energy calculation")
+    p_saif.add_argument("--activity", help="native backward SAIF file, required for energy")
+    p_saif.add_argument("--clock", help="free-running reference clock name directly on the DUT")
+    p_saif.add_argument("--power-log", help="DC log with the matching mapped POWER_DONE marker")
+    p_saif.add_argument("--operations", type=int, help="completed operations in this window")
+    p_saif.add_argument("--sim-log", help="self-checking GLS log with measured work for per-operation energy")
+    p_saif.add_argument("--corner", help="library/PVT label for comparison")
     p_saif.add_argument("--period-ns", type=float, help="clock period in ns for energy calculation")
     p_saif.add_argument("--compare-json", help="baseline audit_eda.py saif --json file for A/B parity")
     p_saif.add_argument("--max-pin-pct-gap", type=float, default=15.0,
-                        help="max allowed pin coverage % delta before marking INCOMPARABLE")
+                        help="maximum pin coverage difference in percentage points")
     p_saif.add_argument("--json", action="store_true")
 
     p_lec = sub.add_parser("lec", help="Audit Synopsys Formality LEC status/log")

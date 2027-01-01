@@ -39,7 +39,8 @@ observable behavior. A self-checking simulation that already compiles the change
 both steps. Batch related edits and rerun when inputs to the result change.
 Use the project's simulator, or Verilator for a new lightweight check. Keep four-state
 simulation where X behavior, initialization or library models matter. Use an independent
-bit-exact reference for numerical outputs. See the [pipeline example](examples/tiny_alu_pipe/tb_alu.sv).
+bit-exact reference for numerical outputs. Start with the [pipeline test](examples/tiny_alu_pipe/tb_alu.sv)
+or [int8 accelerator](examples/dot4_accel/README.md) for signed MACs, RNE, SRAM and idle switching.
 
 | Change or request | Evidence to obtain |
 | --- | --- |
@@ -62,8 +63,8 @@ diagnostics or weaken assertions to shorten a run.
   for a source-level concern. Yosys and sv2v are opt-in diagnostics. Keep them out of
   routine development and the DC path unless explicitly required or investigating a
   concrete structural question. Start at the affected module.
-- [Architecture exploration](references/system-architecture.md) applies to new IP architecture
-  or major redesign. Compare viable alternatives against the same workload and constraints.
+- Use [architecture exploration](references/system-architecture.md) when a design choice
+  remains open. Derive options from the limiting resource and compare on equal terms.
 
 ## Commercial acceptance
 
@@ -73,10 +74,14 @@ If the user requests a diagnostic run on a failing design, label it as such.
 
 Use the [commercial flow](references/commercial-eda.md) on the target server. Build
 from current RTL for a fresh run. Check binding and constraints before optimization
-in the same session when supported. Report setup and hold separately. Run LEC on request
-or when required by the project.
+in the same session when supported. Report setup, hold, electrical violations and
+power targets separately. Run LEC on request or when required by the project.
+For a new flow, [run_ppa.py](eda_runner/scripts/run_ppa.py) supports a read-only
+`--plan`, scoped RTL or DC runs and cold energy runs. Limit workers by host and
+license capacity. Report actual throttling and stage times.
 
-For energy, use native GLS-SAIF from the mapped DUT with online memory counters where
-needed. Check case completion, correct outputs and cycles, capture window, annotation
-and power units. Use full VCD for diagnosis or a demonstrated capture problem. A
-successful command alone does not qualify a power result.
+Stop after synthesis for area or timing. For energy, use native VCS GLS-SAIF from
+the mapped DUT, with online memory counters where needed. Match the DDC and models.
+Check completed work, raw SAIF duration and clock transitions, direct port/pin/net
+coverage, power units and DC diagnostics. Keep RTL estimates separate. No automatic
+VCD fallback. Limit explicit diagnostic waveforms to the affected scope and interval.

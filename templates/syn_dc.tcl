@@ -6,17 +6,20 @@
 #   DC_FILELIST     VCS-style RTL filelist (-f/+incdir+/+define+ supported)
 #   DC_LIB_DB       Space-separated target .db library path(s)
 #   DC_CLK_PERIOD   Clock period in library time units (typically ns)
-#   DC_UNCERTAINTY  Setup/hold clock uncertainty
-#   DC_OUT_LOAD     Output capacitive load
+#   DC_UNCERTAINTY  Setup/hold uncertainty for the built-in constraints
+#   DC_OUT_LOAD     Output load for the built-in constraints
 #
 # Optional env:
+#   DC_CORES             Positive maximum requested cores (default: 1)
 #   DC_CLK_PORT          Clock port name (default: clk)
+#   DC_REFERENCE_CLOCK   Verify this SDC clock period against DC_CLK_PERIOD
 #   DC_IO_DELAY          Input/output external delay (default: 0.2 * DC_CLK_PERIOD)
 #   DC_SDC_FILE          External SDC file (overrides default single-clock constraints)
 #   DC_MACRO_DBS         Additional macro/SRAM .db files for link_library
 #   DC_EXPECT_MACROS     Tcl list of reference globs and counts, e.g. "SRAM_* 6 ROM_* 1"
 #   DC_SYNC_RESET_PORTS  Synchronous reset ports (timed normally; NEVER false-pathed!)
-#   DC_ASYNC_RESET_PORTS Asynchronous reset input ports (cuts external port async assertion path ONLY)
+#   DC_ASYNC_RESET_PORTS Exclude from default data delays. Specify exceptions in project SDC.
+#   POWER_ACTIVITY       Set rtl for explicit RTL SAIF name mapping (default gls)
 #   DC_GATE_CLOCK        1 to enable ICG insertion via compile_ultra -gate_clock (default: 1)
 #   DC_NO_AUTOUNGROUP    1 to keep hierarchy with -no_autoungroup (default: 1; set 0 for max PPA compaction)
 #   DC_PREFLIGHT_ONLY    1 to stop after analyze/elaborate/link/SDC/check_timing/macro references (default: 0)
@@ -45,8 +48,6 @@ set MACRO_DBS  [env_or DC_MACRO_DBS ""]
 set EXPECT_MACROS [env_or DC_EXPECT_MACROS ""]
 set CLK_PORT   [env_or DC_CLK_PORT clk]
 set CLK_PERIOD [require_env DC_CLK_PERIOD]
-set UNCERT     [require_env DC_UNCERTAINTY]
-set OUT_LOAD   [require_env DC_OUT_LOAD]
 set IO_DELAY   [env_or DC_IO_DELAY [expr {0.2 * $CLK_PERIOD}]]
 set SYNC_RSTS  [env_or DC_SYNC_RESET_PORTS ""]
 set ASYNC_RSTS [env_or DC_ASYNC_RESET_PORTS ""]
@@ -55,13 +56,20 @@ set GATE_CLK        [env_or DC_GATE_CLOCK 1]
 set NO_AUTOUNGROUP  [env_or DC_NO_AUTOUNGROUP 1]
 set PREFLIGHT_ONLY  [env_or DC_PREFLIGHT_ONLY 0]
 set ICG_STYLE_ARGS  [env_or DC_ICG_STYLE_ARGS ""]
+set cores [env_or DC_CORES 1]
+if {![string is integer -strict $cores] || $cores < 1} {
+  puts stderr "ERROR: DC_CORES must be a positive integer"
+  exit 2
+}
+set_host_options -max_cores $cores
+puts "DC_REQUESTED_CORES $cores"
 
 file mkdir work reports out
 define_design_lib WORK -path ./work
 
-# Record guidance for Formality LEC and SAIF RTL-to-gate name mapping.
+# Record guidance for Formality. Mapped activity requires no RTL name map.
 set_svf out/${TOP}.svf
-saif_map -start
+if {[env_or POWER_ACTIVITY gls] eq "rtl"} { saif_map -start }
 
 set search_dirs [list .]
 foreach db [concat $LIB_DBS $MACRO_DBS] {
@@ -77,7 +85,7 @@ if {![file isfile $FILELIST]} {
   exit 2
 }
 
-# Use -vcs "-f ..." so +incdir+, +define+, -f/-F, -y, and package order work natively.
+# Use a resolved -f list. Some DC versions misread nested -F as a source.
 if {![analyze -format sverilog -vcs "-f $FILELIST"]} {
   puts stderr "ERROR: RTL analyze failed"
   exit 1
@@ -103,6 +111,9 @@ if {$SDC_FILE ne ""} {
   }
   source -echo -verbose $SDC_FILE
 } else {
+  puts "DC_BUILTIN_CONSTRAINTS no_power_budget"
+  set UNCERT   [require_env DC_UNCERTAINTY]
+  set OUT_LOAD [require_env DC_OUT_LOAD]
   create_clock -name $CLK_PORT -period $CLK_PERIOD [get_ports $CLK_PORT]
   set_clock_uncertainty $UNCERT [get_clocks $CLK_PORT]
 
@@ -118,13 +129,7 @@ if {$SDC_FILE ne ""} {
       set_input_delay $IO_DELAY -clock $CLK_PORT $sync_rst_col
     }
   }
-  # Only external raw asynchronous reset pad assertion may be cut if synchronized internally.
-  if {$ASYNC_RSTS ne ""} {
-    set async_rst_col [get_ports -quiet $ASYNC_RSTS]
-    if {[sizeof_collection $async_rst_col] > 0} {
-      set_false_path -from $async_rst_col
-    }
-  }
+  # A blanket -from exception also cuts release. Use a reviewed SDC for reset paths.
   if {[sizeof_collection [all_outputs]] > 0} {
     set_output_delay $IO_DELAY -clock $CLK_PORT [all_outputs]
     set_load $OUT_LOAD [all_outputs]
@@ -135,6 +140,20 @@ if {[sizeof_collection [all_clocks]] == 0} {
   puts stderr "ERROR: no clocks defined for $TOP"
   exit 1
 }
+set ref_clock [env_or DC_REFERENCE_CLOCK ""]
+if {$ref_clock ne ""} {
+  set clocks [get_clocks -quiet $ref_clock]
+  if {[sizeof_collection $clocks] != 1} {
+    puts stderr "ERROR: expected exactly one reference clock $ref_clock"
+    exit 1
+  }
+  set actual_period [get_attribute $clocks period]
+  if {abs($actual_period - $CLK_PERIOD) > 1.0e-6 * $CLK_PERIOD} {
+    puts stderr "ERROR: $ref_clock period $actual_period differs from expected $CLK_PERIOD"
+    exit 1
+  }
+  puts "DC_REFERENCE_CLOCK $ref_clock $actual_period"
+}
 foreach {pattern expected} $EXPECT_MACROS {
   set actual [sizeof_collection [get_cells -quiet -hierarchical -filter "ref_name =~ $pattern"]]
   if {![string is integer -strict $expected] || $actual != $expected} {
@@ -143,19 +162,21 @@ foreach {pattern expected} $EXPECT_MACROS {
   }
 }
 
-# Separate I/O paths from internal REG2REG paths so estimated IO budgets do not mask core timing.
-set core_regs [all_registers -edge_triggered]
-if {[sizeof_collection $core_regs] > 0} {
-  group_path -name REG2REG -from $core_regs -to $core_regs -weight 2.0 -critical_range [expr {0.1 * $CLK_PERIOD}]
-}
-if {[sizeof_collection [all_inputs]] > 0 && [sizeof_collection $core_regs] > 0} {
-  group_path -name IN2REG -from [all_inputs] -to $core_regs
-}
-if {[sizeof_collection $core_regs] > 0 && [sizeof_collection [all_outputs]] > 0} {
-  group_path -name REG2OUT -from $core_regs -to [all_outputs]
-}
-if {[sizeof_collection [all_inputs]] > 0 && [sizeof_collection [all_outputs]] > 0} {
-  group_path -name IN2OUT -from [all_inputs] -to [all_outputs]
+# Preserve the project's own grouping when using an external SDC.
+if {$SDC_FILE eq ""} {
+  set core_regs [all_registers -edge_triggered]
+  if {[sizeof_collection $core_regs] > 0} {
+    group_path -name REG2REG -from $core_regs -to $core_regs -weight 2.0 -critical_range [expr {0.1 * $CLK_PERIOD}]
+  }
+  if {[sizeof_collection [all_inputs]] > 0 && [sizeof_collection $core_regs] > 0} {
+    group_path -name IN2REG -from [all_inputs] -to $core_regs
+  }
+  if {[sizeof_collection $core_regs] > 0 && [sizeof_collection [all_outputs]] > 0} {
+    group_path -name REG2OUT -from $core_regs -to [all_outputs]
+  }
+  if {[sizeof_collection [all_inputs]] > 0 && [sizeof_collection [all_outputs]] > 0} {
+    group_path -name IN2OUT -from [all_inputs] -to [all_outputs]
+  }
 }
 
 redirect reports/check_timing_pre.rpt {
@@ -192,18 +213,21 @@ if {$NO_AUTOUNGROUP eq "1"} {
 if {$GATE_CLK eq "1"} {
   lappend compile_cmd -gate_clock
 }
+set compile_start [clock seconds]
 if {![eval $compile_cmd]} {
   puts stderr "ERROR: compile_ultra failed"
   exit 1
 }
+puts "DC_COMPILE_ELAPSED_SECONDS [expr {[clock seconds] - $compile_start}]"
 
+# Save the same legal instance names for GLS and subsequent DDC annotation.
+change_names -rules verilog -hierarchy
 redirect reports/check_design_post.rpt { check_design }
 redirect reports/check_timing_post.rpt {
   check_timing
 }
 redirect reports/qor.rpt               { report_qor }
 redirect reports/area.rpt              { report_area -hierarchy }
-redirect reports/power.rpt             { report_power -hierarchy }
 redirect reports/timing_setup.rpt      { report_timing -delay_type max -max_paths 20 -nets -transition_time -capacitance }
 redirect reports/timing_hold.rpt       { report_timing -delay_type min -max_paths 20 -nets -transition_time -capacitance }
 redirect reports/constraints.rpt       { report_constraint -all_violators }

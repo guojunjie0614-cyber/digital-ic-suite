@@ -139,6 +139,51 @@ class AuditEdaReplayTests(unittest.TestCase):
             self.assertEqual(result["metrics"]["latches"], 2)
             self.assertEqual(run_audit(*args, "--allow-latches", "2")[0], 0)
 
+    def test_dc_constraint_sections_rounded_violations_and_pipe_icg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "check_timing_post.rpt").write_text("Information: Checking no_clock.\n")
+            (root / "latches.rpt").write_text("")
+            (root / "qor.rpt").write_text("Cell Area: 250316.253591\nCritical Path Slack: 0.25\n")
+            (root / "clock_gating.rpt").write_text(
+                "| Number of Clock gating elements | 743 |\n| Number of Gated registers | 19763 (99.53%) |\n")
+            con = root / "constraints.rpt"
+            con.write_text("min_delay/hold ('clk' group)\nq -0.12 (VIOLATED)\n"
+                           "d 0.00 (VIOLATED: increase significant digits)\n"
+                           "max_leakage_power\nchip -100 (VIOLATED)\nmax_delay/setup\nq -0.01 (VIOLATED)\n"
+                           "max_fanout\nnet 12 (VIOLATED)\nmax_area\nchip 1 (VIOLATED)\n")
+            args = ("dc", "--reports-dir", tmp, "--expect-icg")
+            rc, data = run_audit(*args, "--allow-drv")
+            self.assertEqual(rc, 1, data)
+            metrics = data["metrics"]
+            self.assertEqual(metrics["constraint_violations"],
+                             dict(drv=1, setup=1, hold=2, power=1, other=1))
+            self.assertEqual(metrics["drv_violations"], 1)
+            self.assertEqual(metrics["icg_elements"], 743)
+            self.assertEqual(metrics["icg_gated_registers"], 19763)
+            self.assertEqual(metrics["icg_gated_pct"], 99.53)
+            self.assertEqual(metrics["total_cell_area"], 250316.253591)
+            con.write_text("max_transition\nn1 -2 (VIOLATED)\nmax_capacitance\nn2 -1 (VIOLATED)\n")
+            self.assertEqual(run_audit(*args)[1]["metrics"]["drv_violations"], 2)
+            self.assertEqual(run_audit(*args, "--allow-drv")[0], 0)
+            con.write_text("Report : constraint\n")
+            self.assertEqual(run_audit(*args)[0], 2)
+            con.write_text("This design has no violated constraints.\n")
+            self.assertEqual(run_audit(*args)[0], 0)
+            log = root / "dc.log"
+            args += ("--log", str(log))
+            con.write_text("max_leakage_power\nchip 0.00 179.39 -179.39 (VIOLATED)\n")
+            marker = "Beginning Leakage Power Optimization  (max_leakage_power 0)\n"
+            log.write_text(marker)
+            self.assertEqual(run_audit(*args)[0], 1)
+            log.write_text("DC_BUILTIN_CONSTRAINTS no_power_budget\n" + marker)
+            rc, result = run_audit(*args)
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(result["metrics"]["constraint_violations"]["leakage_objective"], 1)
+            self.assertIn("minimization", result["warnings"][0])
+            con.write_text("max_leakage_power\nchip 100.00 179.39 -79.39 (VIOLATED)\n")
+            self.assertEqual(run_audit(*args)[0], 1)
+
     def test_vcs_pass_does_not_mask_failures(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "sim.log"
@@ -288,15 +333,87 @@ class AuditEdaReplayTests(unittest.TestCase):
             self.assertEqual(rc_ok, 0, data_ok)
             self.assertEqual(data_ok["status"], "pass")
 
+    def test_energy_requires_real_dut_clock_window_and_clean_power_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rpt, pwr, log, raw = (root / name for name in ("report", "power", "power.log", "dut.saif"))
+            rpt.write_text("Ports 4/4 (100%)\nPins 5/5 (100%)\nNets 6/6 (100%)\n")
+            pwr.write_text("Total Power = 18.7 uW\n")
+            marker = "POWER_INPUT case=alu mode=gls instance=tb/dut file=dut.saif\nPOWER_DONE alu (gls)\n"
+            log.write_text(marker)
+            args = ("saif", "--report", str(rpt), "--power-report", str(pwr), "--case", "alu",
+                    "--instance", "tb/dut", "--window", "active", "--cycles", "6", "--period-ns", "10")
+            rc, result = run_audit(*args)
+            self.assertEqual(rc, 2)
+            self.assertIsNone(result["metrics"]["energy_uj"])
+            sim = root / "sim.log"
+            sim.write_text("PASS case=alu cycles=6 operations=2\n")
+            args += ("--activity", str(raw), "--clock", "clk", "--power-log", str(log),
+                     "--operations", "2", "--sim-log", str(sim))
+            valid = ('/* VCS */\n(SAIFILE (DIRECTION "backward") (TIMESCALE 10 ps) (DURATION 6000.00)\n'
+                     '(INSTANCE tb (INSTANCE dut (NET (clk\n (T0 3000) (T1 3000) (TX 0) (TC 12)))\n'
+                     '(INSTANCE child (PORT (clk (T0 3000)(T1 3000)(TX 0)(TC 12)))))))\n')
+            raw.write_text(valid)
+            rc, result = run_audit(*args)
+            self.assertEqual(rc, 0, result)
+            self.assertEqual(result["metrics"]["clock_tc"], 12)
+            self.assertAlmostEqual(result["metrics"]["energy_pj"], 1.122)
+            self.assertAlmostEqual(result["metrics"]["energy_per_op_pj"], .561)
+            log.write_text(marker + "Report : power\n" + pwr.read_text() + "Report : saif\n" + rpt.read_text())
+            self.assertEqual(run_audit(*args)[0], 0)
+            pwr.write_text("Total Power = 8 uW\n")
+            self.assertEqual(run_audit(*args)[0], 1)
+            pwr.write_text("Total Power = 18.7 uW\n")
+            log.write_text(marker + "Report : saif\nPorts 4/4 (100%)\nPins 9/9 (100%)\nNets 6/6 (100%)\n")
+            self.assertEqual(run_audit(*args)[0], 1)
+            digest = result["metrics"]["activity_sha256"]
+            log.write_text(marker.replace("file=dut.saif", "file=/original/dut.saif") +
+                           f"ACTIVITY_SHA256 {digest}\n")
+            self.assertEqual(run_audit(*args)[0], 0)
+            log.write_text(marker)
+            rpt.write_text("Ports 95/100 (95%)\nPins 5/5 (100%)\nNets 6/6 (100%)\n")
+            self.assertEqual(run_audit(*args)[0], 1)
+            self.assertEqual(run_audit(*args, "--min-port-pct", "95")[0], 0)
+            rpt.write_text("Ports 4/4 (100%)\nPins 5/5 (100%)\nNets 6/6 (100%)\n")
+            for bad in (valid.replace("TC 12", "TC 11", 1), valid.replace("TX 0", "TX 1", 1),
+                        valid.replace("T1 3000", "T1 2999", 1), valid.replace("10 ps", "1 ns"),
+                        valid.replace("dut", "other"), valid.replace("(clk", "(clk_en", 1),
+                        valid.replace("backward", "forward"), valid[:-2]):
+                with self.subTest(bad=bad):
+                    raw.write_text(bad)
+                    rc, result = run_audit(*args)
+                    self.assertEqual(rc, 1, result)
+                    self.assertIsNone(result["metrics"]["energy_uj"])
+            raw.write_text(valid)
+            for option, value in (("--cycles", "60"), ("--period-ns", "0"),
+                                  ("--operations", "0"), ("--operations", "20")):
+                self.assertEqual(run_audit(*args, option, value)[0], 1)
+            sim.write_text("PASS case=alu cycles=6 operations=2\nmismatches=1\n")
+            self.assertEqual(run_audit(*args)[0], 1)
+            sim.write_text("PASS case=alu cycles=6 operations=2\n")
+            for bad in (marker.replace("dut.saif", "other.saif"), marker + "ACTIVITY_SHA256 stale\n",
+                        marker.replace("tb/dut", "tb/child"), "POWER_DONE alu (rtl)", "POWER_DONE other (gls)",
+                        "Warning: clock conflict (PWR-12)\nPOWER_DONE alu (gls)",
+                        "Error: link failed\nPOWER_DONE alu (gls)"):
+                log.write_text(bad)
+                self.assertEqual(run_audit(*args)[0], 1)
+
     def test_saif_rejects_unparseable_power_port_pin_mixup_and_missing_side_coverage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             saif_base = root / "saif_base.rpt"
-            saif_base.write_text("Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 1000 / 2000 (50.00%)\n")
+            saif_base.write_text("Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 1000 / 2000 (50.00%)\n"
+                                 "Nets 100/100 (100%)\n")
+            raw, log = root / "trace.saif", root / "power.log"
+            raw.write_text('(SAIFILE (DIRECTION "backward")(TIMESCALE 1 ns)(DURATION 1000000)'
+                           '(INSTANCE tb (INSTANCE dut (PORT (clk (T0 500000)(T1 500000)(TX 0)(TC 200000))))))')
+            log.write_text("read_saif -input trace.saif -instance_name tb/dut\nPOWER_DONE WK1 (gls)\n")
+            capture = ("--clock", "clk", "--activity", str(raw), "--power-log", str(log),
+                       "--min-pin-pct", "1", "--corner", "tt")
             pwr_base = root / "pwr_base.rpt"
             pwr_base.write_text("Total Power = 2.00 mW\n")
             rc_b, data_b = run_audit(
-                "saif", "--report", str(saif_base), "--power-report", str(pwr_base),
+                "saif", *capture, "--report", str(saif_base), "--power-report", str(pwr_base),
                 "--case", "WK1", "--instance", "tb/dut", "--window", "full",
                 "--cycles", "100000", "--period-ns", "10.0",
             )
@@ -304,7 +421,7 @@ class AuditEdaReplayTests(unittest.TestCase):
             self.assertAlmostEqual(data_b["metrics"]["energy_uj"], 2.0, places=4)
             base_json = root / "base.json"
             base_json.write_text(json.dumps(data_b))
-            compare = ("saif", "--report", str(saif_base), "--power-report", str(pwr_base),
+            compare = ("saif", *capture, "--report", str(saif_base), "--power-report", str(pwr_base),
                        "--case", "WK1", "--instance", "tb/dut", "--window", "full",
                        "--cycles", "100000", "--period-ns", "10.0", "--compare-json", str(base_json))
             saif_base.write_text("Unannotated Pins: 99 / 100 (99%)\n" + saif_base.read_text())
@@ -340,7 +457,7 @@ class AuditEdaReplayTests(unittest.TestCase):
             saif_ports_only = root / "saif_ports_only.rpt"
             saif_ports_only.write_text("Primary Inputs: 20 / 20 (100.00%)\n")
             rc_miss_pin, data_mp = run_audit(
-                "saif", "--report", str(saif_ports_only), "--power-report", str(pwr_base),
+                "saif", *capture, "--report", str(saif_ports_only), "--power-report", str(pwr_base),
                 "--case", "WK1", "--instance", "tb/dut", "--window", "full",
                 "--cycles", "100000", "--period-ns", "10.0",
                 "--compare-json", str(base_json),
@@ -350,9 +467,10 @@ class AuditEdaReplayTests(unittest.TestCase):
 
             # Mismatched coverage (8% vs 50%) must return INCOMPARABLE (rc=2).
             saif_low = root / "saif_low.rpt"
-            saif_low.write_text("Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 160 / 2000 (8.00%)\n")
+            saif_low.write_text("Primary Inputs: 20 / 20 (100.00%)\nTotal Pins: 160 / 2000 (8.00%)\n"
+                                "Nets 100/100 (100%)\n")
             rc_inc, data_inc = run_audit(
-                "saif", "--report", str(saif_low), "--power-report", str(pwr_base),
+                "saif", *capture, "--report", str(saif_low), "--power-report", str(pwr_base),
                 "--case", "WK1", "--instance", "tb/dut", "--window", "full",
                 "--cycles", "100000", "--period-ns", "10.0",
                 "--compare-json", str(base_json),

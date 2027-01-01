@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """Lightweight cross-tool SystemVerilog static guards (pure Python stdlib).
 
-Catches high-impact bugs that permissive local simulators (e.g., Verilator)
-accept silently but commercial simulators (VCS/Xcelium) or synthesis (DC/Genus)
-miscompile or deadlock on:
+Flags source patterns that deserve a portability check against the target tools.
   1. impure_cont_func : function called in a continuous assignment (`assign` /
                         `wire x = f(...)`) reading module-scope signals outside
-                        its formal arguments (IEEE 1800 §10.3 sensitivity trap).
+                        its formal arguments.
   2. rtl_inline_init  : module/generate-scope time-0 initializer on RTL `logic`
-                        / `reg` / `bit` variables (ignored by synthesis).
+                        / `reg` / `bit` variables (target-dependent synthesis).
   3. unsafe_case      : `casex` or `full_case` / `parallel_case` pragmas.
 """
 
@@ -469,7 +467,7 @@ def analyze_module(
                         "rule": "unsafe_case",
                         "file": rel_path,
                         "line": tokens[f_end][2],
-                        "message": "avoid `casex` in synthesizable RTL (treats input X/Z as don't-care); use `unique case (...) inside`",
+                        "message": "casex masks input X/Z. Use exact case or explicit pattern masks with defined priority",
                     })
                 f_end += 1
             if v == "function":
@@ -496,7 +494,7 @@ def analyze_module(
                             "rule": "unsafe_case",
                             "file": rel_path,
                             "line": tokens[j][2],
-                            "message": "avoid `casex` in synthesizable RTL (treats input X/Z as don't-care); use `unique case (...) inside`",
+                            "message": "casex masks input X/Z. Use exact case or explicit pattern masks with defined priority",
                         })
             i = nxt
             continue
@@ -604,8 +602,8 @@ def analyze_module(
                     "file": rel_path,
                     "line": init_ln,
                     "message": (
-                        f"time-0 inline initializer on RTL variable '{init_name}' is ignored by "
-                        "synthesis (use separate declaration + assign, wire, or explicit reset)"
+                        f"variable initializer on '{init_name}' runs once. Check target power-up support, "
+                        "or use a continuous driver for live logic and an explicit reset for required state"
                     ),
                 })
             i = s_end + 1
@@ -671,7 +669,7 @@ def analyze_module(
                 "line": ln,
                 "message": (
                     f"function '{callee}' called in continuous assignment implicitly reads module "
-                    f"signal(s) [{sigs}] outside its argument list (IEEE 1800 §10.3 VCS/Xcelium sensitivity trap)"
+                    f"signal(s) [{sigs}] outside its argument list. Pass changing inputs explicitly and test a mode change"
                 ),
             })
 

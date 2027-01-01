@@ -1,0 +1,23 @@
+{
+  "top": "dot4_accel",
+  "rtl": "rtl.f",
+  "tb": "tb_dot4",
+  "tb_sources": ["../../templates/sram_activity.sv", "tb_dot4.sv"],
+  "instance": "tb_dot4/dut",
+  "clock": "clk_i",
+  "period_ns": 10,
+  "dc": {
+    "DC_UNCERTAINTY": 0.05,
+    "DC_OUT_LOAD": 0.005,
+    "DC_GATE_CLOCK": 1,
+    "DC_SYNC_RESET_PORTS": "rst_ni"
+  },
+  "expect_icg": true,
+  "gate_flags": ["+notimingchecks"],
+  "prepare": "golden.py",
+  "memory_banks": ["weights"],
+  "cases": [
+    {"name": "dense", "window": "load_compute_drain", "cycles": 77, "operations": 64},
+    {"name": "sparse", "window": "load_compute_drain", "cycles": 206, "operations": 64}
+  ]
+}
